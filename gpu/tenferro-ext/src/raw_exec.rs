@@ -25,7 +25,8 @@ use cudarc::driver::{result as driver, sys as driver_sys};
 use tenferro_gpu::cuda::raw::{with_cuda_engine, Session};
 use tenferro_gpu::cuda::{CudaRuntime, CudaRuntimeIdentity};
 use tenferro_tensor::{
-    DotGeneralConfig, Engine, Tensor, TensorDot, TensorRead, TensorScalar, TensorWrite, TypedTensor,
+    DotGeneralConfig, Engine, Error, Tensor, TensorDot, TensorRead, TensorScalar, TensorWrite,
+    TypedTensor,
 };
 
 mod exchange;
@@ -37,6 +38,8 @@ pub use rng::DeviceRng;
 mod f64_linalg;
 mod status;
 mod upload;
+
+const DOWNLOAD_F64: &str = "RawExec::download_f64";
 
 /// Traffic issued through `RawExec` on the calling host thread. These counters do
 /// not include transfers or implicit barriers inside CUDA libraries or the provider.
@@ -156,6 +159,30 @@ impl DeviceBuffer {
         })
     }
 
+    // A complete download needs no contraction shape. Both the backing
+    // tensor and the logical payload must cover exactly the requested data.
+    fn full_f64(&self, len: usize) -> tenferro_tensor::Result<&TypedTensor<f64>> {
+        let tensor = self.storage.as_typed::<f64>().ok_or_else(|| {
+            Error::invalid_argument(DOWNLOAD_F64, "buffer", "FP64 storage required")
+        })?;
+        if len == 0
+            || tensor.n_elements() != len
+            || len.checked_mul(size_of::<f64>()) != Some(self.bytes)
+        {
+            return Err(Error::invalid_argument(
+                DOWNLOAD_F64,
+                "len",
+                format!(
+                    "requested {len} FP64 elements, need a full nonempty result \
+                     ({} elements, {} logical bytes)",
+                    tensor.n_elements(),
+                    self.bytes,
+                ),
+            ));
+        }
+        Ok(tensor)
+    }
+
     /// Number of f32 elements.
     pub fn len(&self) -> usize {
         self.bytes / std::mem::size_of::<f32>()
@@ -203,6 +230,33 @@ mod buffer_tests {
     }
 
     #[test]
+    fn full_f64_results_check_logical_and_physical_extents_before_transfer() {
+        let storage = || TypedTensor::from_vec_col_major(vec![2], vec![1.0_f64, 2.0]).unwrap();
+        let exact = DeviceBuffer::raw(storage(), 16);
+        assert_eq!(exact.full_f64(2).unwrap().shape(), &[2]);
+        assert!(exact.f64_tensor().is_err());
+        for len in [0, 1, 3, usize::MAX] {
+            assert!(exact.full_f64(len).is_err());
+        }
+        let padded = DeviceBuffer::raw(storage(), 8);
+        assert!(padded.full_f64(1).is_err());
+        assert!(padded.full_f64(2).is_err());
+        let sentinel = DeviceBuffer::raw(
+            TypedTensor::from_vec_col_major([1], vec![0_f64]).unwrap(),
+            0,
+        );
+        assert!(sentinel.full_f64(0).is_err());
+        assert!(sentinel.full_f64(1).is_err());
+        let empty = DeviceBuffer::shaped_f64(TypedTensor::from_vec_col_major([0], vec![]).unwrap());
+        assert!(empty.full_f64(0).is_err());
+        let other = DeviceBuffer::raw(
+            TypedTensor::from_vec_col_major([2], vec![0_f32; 2]).unwrap(),
+            8,
+        );
+        assert!(other.full_f64(1).is_err());
+    }
+
+    #[test]
     fn only_explicit_shapes_are_contraction_operands() {
         let vector = || TypedTensor::from_vec_col_major(vec![1], vec![0_f64]).unwrap();
         for bytes in [0, size_of::<f64>()] {
@@ -219,6 +273,7 @@ mod buffer_tests {
         let matrix = TypedTensor::from_vec_col_major(vec![2, 3], data).unwrap();
         let shaped = DeviceBuffer::shaped_f64(matrix);
         assert_eq!(shaped.byte_len(), 6 * size_of::<f64>());
+        assert_eq!(shaped.full_f64(6).unwrap().shape(), &[2, 3]);
         let tensor = shaped.f64_tensor().unwrap();
         assert_eq!(tensor.shape(), &[2, 3]);
         assert_eq!(tensor.as_slice::<f64>().unwrap().as_ptr(), original);
@@ -304,6 +359,22 @@ impl<'r, 's> RawExec<'r, 's> {
         self.stream
     }
 
+    // A captured copy or release could be replayed after the host allocation
+    // is freed. This applies to the session's pinned download staging as well.
+    fn transfer_stream(&self, op: &'static str) -> tenferro_tensor::Result<driver_sys::CUstream> {
+        let stream = self.stream as driver_sys::CUstream;
+        // SAFETY: the tenferro raw session owns this stream throughout the call.
+        let status = unsafe { driver::stream::is_capturing(stream) }
+            .map_err(|error| driver_error("cuStreamIsCapturing", error, None))?;
+        if status != driver_sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE {
+            return Err(Error::unsupported(
+                op,
+                "host transfers cannot be captured in a CUDA graph",
+            ));
+        }
+        Ok(stream)
+    }
+
     /// Allocate a zero-filled dense f32 buffer.
     pub fn alloc(&self, floats: usize) -> tenferro_tensor::Result<DeviceBuffer> {
         let storage = self.raw.alloc_output::<f32>(&[floats.max(1)])?;
@@ -321,7 +392,7 @@ impl<'r, 's> RawExec<'r, 's> {
     /// The host slice can be reused as soon as this call returns. Reject
     /// stream capture before allocating, even for the empty sentinel.
     pub fn upload_f64(&self, values: &[f64]) -> tenferro_tensor::Result<DeviceBuffer> {
-        let stream = self.upload_stream()?;
+        let stream = self.transfer_stream(upload::OP)?;
         if values.is_empty() {
             // The logical length is zero, but kernels still get a non-null
             // initialized sentinel. No host transfer is needed.
@@ -371,11 +442,35 @@ impl<'r, 's> RawExec<'r, 's> {
         Ok(pointer as DevPtr)
     }
 
+    /// Read a complete nonempty FP64 result on this session's stream.
+    /// Tenferro validates the allocation domain, stages the copy in reusable
+    /// pinned memory and waits once. The returned vector is column-major.
+    /// Reject graph capture before staging. Use [`Self::download`] for
+    /// subranges, sentinels or caller-owned output.
+    pub fn download_f64(
+        &self,
+        buffer: &DeviceBuffer,
+        len: usize,
+    ) -> tenferro_tensor::Result<Vec<f64>> {
+        let source = buffer.full_f64(len)?;
+        self.transfer_stream(DOWNLOAD_F64)?;
+        let tensor = self.raw.download_tensor(source, DOWNLOAD_F64)?;
+        count(|c| {
+            c.download_calls += 1;
+            c.download_bytes += buffer.byte_len() as u64;
+            c.synchronizations += 1;
+        });
+        self.completed();
+        // The session already returned a column-major host tensor. Export
+        // only its vector so there is no second allocation for the shape.
+        tensor.into_host_vec().map_err(|e| e.into_parts().1)
+    }
+
     /// Copy `src` into `out` after all enqueued work and wait for it.
     ///
     /// # Safety
     ///
-    /// `src` must hold at least `out.len()` elements.
+    /// `src` must hold at least `out.len()` elements. Graph capture is unsupported.
     pub unsafe fn download<T: Copy>(
         &self,
         out: &mut [T],
@@ -446,9 +541,14 @@ impl<'r, 's> RawExec<'r, 's> {
     pub fn synchronize(&self) -> tenferro_tensor::Result<()> {
         count(|c| c.synchronizations += 1);
         self.raw.synchronize()?;
+        self.completed();
+        Ok(())
+    }
+
+    // Only a successful wait establishes that all queued work has retired.
+    fn completed(&self) {
         self.uploads.completed();
         self.pending_kernels.set(false);
-        Ok(())
     }
 }
 

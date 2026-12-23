@@ -471,7 +471,11 @@ fn interval_bounds_reject_inputs_before_submitting_any_transfers() {
     let traffic = raw_exec_counters() - start;
     assert_eq!((traffic.upload_calls, traffic.upload_bytes), (3, 32));
     assert_eq!((traffic.scopes, traffic.synchronizations), (2, 2));
+    let start = raw_exec_counters();
     let out = s.download_all(b).unwrap();
+    let traffic = raw_exec_counters() - start;
+    assert_eq!((traffic.download_calls, traffic.download_bytes), (4, 56));
+    assert_eq!((traffic.scopes, traffic.synchronizations), (1, 5));
     assert_eq!(out.aw, [9, 0]);
     assert_eq!(out.pf, [8., 5.]); // exact copies from the two uploads
     with_raw_exec(b, "test.interval.prefix", |exec| {
@@ -510,10 +514,15 @@ fn interval_complex_walker_transfer_preserves_the_first_slot() {
     assert_eq!((traffic.download_calls, traffic.download_bytes), (4, 36));
     assert_eq!((traffic.scopes, traffic.synchronizations), (2, 6));
     assert_eq!(s.download_pf(b, 1).unwrap(), pf);
+    let start = raw_exec_counters();
     let out = s.download_all(b).unwrap();
+    let traffic = raw_exec_counters() - start;
+    assert_eq!((traffic.download_calls, traffic.download_bytes), (4, 72));
+    assert_eq!((traffic.scopes, traffic.synchronizations), (1, 5));
     assert_eq!(out.ele, [0, 0, 1, 0]);
     assert_eq!(out.pf, [0., 0., 5., -3.]);
     assert_eq!(out.aw, [0, 4]);
+    assert_eq!(out.logip, [0., -2.]);
     with_raw_exec(b, "test.interval.complex_slots", |exec| {
         let mut inv = [0f64; 16];
         // SAFETY: two interleaved 2×2 inverse matrices.

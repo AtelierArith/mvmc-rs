@@ -201,8 +201,11 @@ fn full_f64_upload_rejects_graph_capture_before_allocating() {
     };
 
     let mut engine = backend();
+    let input =
+        with_kernel_exec(&mut engine, "prepare.capture.f64", |exec| exec.alloc_f64(1)).unwrap();
     let before = engine.runtime().stats().unwrap().retirement;
-    let errors = with_kernel_exec(&mut engine, "upload.capture.f64", |exec| {
+    let pinned = engine.runtime().pinned_staging_allocations();
+    let errors = with_kernel_exec(&mut engine, "transfer.capture.f64", |exec| {
         let stream = exec.stream_handle() as _;
         let counters = raw_exec_counters();
         // SAFETY: capture is confined to this thread and scope. Drop even an
@@ -213,23 +216,25 @@ fn full_f64_upload_rejects_graph_capture_before_allocating() {
                 CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
             )
             .unwrap();
-            let errors = [&[][..], &[1.0][..]]
+            let uploads = [&[][..], &[1.0][..]]
                 .map(|values| exec.upload_f64(values).err().map(|error| error.kind()));
+            let download = exec.download_f64(&input, 1).err().map(|error| error.kind());
             graph::destroy(stream::end_capture(stream).unwrap()).unwrap();
-            errors
+            [uploads[0], uploads[1], download]
         };
         assert_eq!(raw_exec_counters(), counters);
         Ok(errors)
     })
     .unwrap();
     let after = engine.runtime().stats().unwrap().retirement;
+    assert_eq!(engine.runtime().pinned_staging_allocations(), pinned);
     // Even the empty sentinel would record an allocation and a zero fill.
     // A rejected nonempty upload must leave no allocation in the graph either.
     let allocations = after.allocations - before.allocations;
     let zero_fills = after.zero_fills - before.zero_fills;
     assert_eq!(
         (errors, allocations, zero_fills),
-        ([Some(ErrorKind::Unsupported); 2], 0, 0)
+        ([Some(ErrorKind::Unsupported); 3], 0, 0)
     );
 }
 
@@ -458,6 +463,75 @@ fn raw_upload_retains_distinct_fp64_sources_across_waiting_scopes() {
 }
 
 #[test]
+#[ignore = "requires CUDA for a typed result after asynchronous uploads and a Rust kernel"]
+fn full_f64_download_checks_ranges_and_stream_completion() {
+    use tenferro_ext::raw_exec::Arg;
+    use tenferro_tensor::ValidationKind;
+
+    let mut engine = backend();
+    let before = raw_exec_counters();
+    let values = with_kernel_exec(&mut engine, "result.full", |exec| {
+        let module = exec.module(ptx_test_support::rust_ptx(), &["fmad_probe"])?;
+        let input = exec.upload_f64(&[1.5, -2., 0.5])?;
+        let result = exec.alloc_f64_tensor(&[2, 2])?;
+        let words = exec.alloc_bytes(32)?;
+        let empty = exec.alloc_f64(0)?;
+        let initial = raw_exec_counters();
+        for (buffer, len) in [
+            (&result, 3),
+            (&result, 5),
+            (&words, 4),
+            (&empty, 0),
+            (&empty, 1),
+        ] {
+            assert_eq!(
+                exec.download_f64(buffer, len).unwrap_err().kind(),
+                ErrorKind::Validation(ValidationKind::InvalidArgument)
+            );
+        }
+        assert_eq!(raw_exec_counters(), initial);
+        let mut host = [0., -0., 1.25, -2.5];
+        let output = exec.ptr(&result)?;
+        // SAFETY: one thread reads three initialized inputs and overwrites
+        // the first of four result elements on this stream.
+        unsafe {
+            exec.upload(output, &host)?;
+            host.fill(f64::NAN);
+            exec.launch(
+                module.function("fmad_probe")?,
+                (1, 1, 1),
+                1,
+                0,
+                &[Arg::P(exec.ptr(&input)?), Arg::P(output)],
+            )?;
+        }
+        let values = exec.download_f64(&result, 4)?;
+        // The raw path still handles a partial range without the other lanes.
+        let mut tail = [0.0_f64; 2];
+        // SAFETY: tail covers the last two FP64 elements.
+        unsafe { exec.download(&mut tail, output + 16)? };
+        assert_eq!(tail, [1.25, -2.5]);
+        Ok(values)
+    })
+    .unwrap();
+    // One exact binary multiply and addition. The other lanes are pure copies.
+    assert!((values[0] + 2.5).abs() <= f64::EPSILON);
+    assert_eq!(values[1..], [-0., 1.25, -2.5]);
+    assert!(values[1].is_sign_negative());
+    assert_eq!(
+        raw_exec_counters() - before,
+        RawExecCounters {
+            scopes: 1,
+            upload_calls: 2,
+            upload_bytes: 56,
+            download_calls: 2,
+            download_bytes: 48,
+            synchronizations: 3, // one per read and the final scope wait
+        }
+    );
+}
+
+#[test]
 #[ignore = "requires CUDA"]
 fn resident_tensor_buffers_preserve_scope_and_runtime_ownership() {
     let device = cuda_devices().unwrap()[0].id();
@@ -491,6 +565,10 @@ fn resident_tensor_buffers_preserve_scope_and_runtime_ownership() {
                 ErrorKind::RuntimeState
             );
         }
+        assert_eq!(
+            exec.download_f64(&values, 2).unwrap_err().kind(),
+            ErrorKind::RuntimeState
+        );
         assert!(rng.fill_u32(exec, &mut tape, 4).is_err());
         assert!(rng.fill_u32(exec, &mut foreign_tape, 4).is_err());
         Ok(())

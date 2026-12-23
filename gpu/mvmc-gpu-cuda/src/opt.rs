@@ -41,6 +41,8 @@ pub mod physcal;
 #[cfg(test)]
 mod rbm_tests;
 #[cfg(test)]
+mod result_tests;
+#[cfg(test)]
 mod scope_tests;
 #[cfg(test)]
 mod tests;
@@ -369,6 +371,38 @@ fn upload_into<T: Copy>(
         unsafe { exec.upload(exec.ptr(&b)?, values)? };
     }
     Ok(b)
+}
+
+/// Read the larger result first so both copies can reuse one pinned allocation.
+fn download_opt_results(
+    exec: &RawExec<'_, '_>,
+    (history, steps): (&DeviceBuffer, usize),
+    (parameters, dim): (&DeviceBuffer, usize),
+) -> tenferro_tensor::Result<(Vec<f64>, Vec<f64>)> {
+    if dim > steps {
+        let values = exec.download_f64(parameters, dim)?;
+        Ok((exec.download_f64(history, steps)?, values))
+    } else {
+        Ok((
+            exec.download_f64(history, steps)?,
+            exec.download_f64(parameters, dim)?,
+        ))
+    }
+}
+
+fn parameter_components(
+    values: Vec<f64>,
+    complex: bool,
+) -> tenferro_tensor::Result<(Vec<f64>, Vec<f64>)> {
+    if complex {
+        Ok(crate::complex_pairs(&values)?
+            .iter()
+            .map(|z| (z.re, z.im))
+            .unzip())
+    } else {
+        let zeros = vec![0.; values.len()];
+        Ok((values, zeros))
+    }
 }
 
 fn tenferro_products_available<B: Engine + ?Sized>(
@@ -2090,23 +2124,12 @@ impl State {
             if let Some(failure) = ResidentFailure::from_status(error[0]) {
                 return Err(gpu_error(format!("GPU Opt failed: {failure}")));
             }
-            let mut energies = vec![0.; self.steps];
-            let mut values = vec![0.; self.model.sr_dimension()];
-            unsafe {
-                exec.download(&mut energies, exec.ptr(&self.buffers.history)?)?;
-                exec.download(&mut values, exec.ptr(&self.buffers.parameters)?)?;
-            }
-            let (parameters, parameters_imag) = if self.model.complex {
-                values
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|z| (z[0], z[1]))
-                    .unzip()
-            } else {
-                let zeros = vec![0.; values.len()];
-                (values, zeros)
-            };
+            let (energies, values) = download_opt_results(
+                exec,
+                (&self.buffers.history, self.steps),
+                (&self.buffers.parameters, self.model.sr_dimension()),
+            )?;
+            let (parameters, parameters_imag) = parameter_components(values, self.model.complex)?;
             let mut cg_iterations = vec![];
             let mut cg_fallback = vec![];
             let mut cg_no_active = vec![];

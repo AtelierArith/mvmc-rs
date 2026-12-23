@@ -7,7 +7,7 @@ use std::mem::{self, MaybeUninit};
 use std::sync::{Arc, Mutex};
 use tenferro_tensor::{Error, Result};
 
-const OP: &str = "tenferro-ext::raw_exec::upload";
+pub(super) const OP: &str = "tenferro-ext::raw_exec::upload";
 type Bytes = Vec<MaybeUninit<u8>>;
 
 // Cache one batch of medium-sized transfers per engine. Bound capacity,
@@ -97,7 +97,7 @@ impl RawExec<'_, '_> {
         if mem::size_of_val(data) == 0 {
             return Ok(());
         }
-        let stream = self.upload_stream()?;
+        let stream = self.transfer_stream(OP)?;
         // SAFETY: the caller supplies the range and the stream is not capturing.
         unsafe { self.submit_upload(dst, data, stream) }
     }
@@ -105,7 +105,7 @@ impl RawExec<'_, '_> {
     /// # Safety
     ///
     /// The range and source must meet `upload`'s requirements. Pass the
-    /// stream returned by `upload_stream` without starting capture in between.
+    /// stream returned by `transfer_stream` without starting capture in between.
     pub(super) unsafe fn submit_upload<T: Copy>(
         &self,
         dst: DevPtr,
@@ -126,21 +126,6 @@ impl RawExec<'_, '_> {
         })
     }
 
-    pub(super) fn upload_stream(&self) -> Result<sys::CUstream> {
-        let stream = self.stream as sys::CUstream;
-        // SAFETY: the tenferro raw session owns this stream throughout the call.
-        let status = unsafe { driver::stream::is_capturing(stream) }
-            .map_err(|error| driver_error("cuStreamIsCapturing", error, None))?;
-        // A captured copy or release could be replayed after the source is freed.
-        if status != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE {
-            return Err(Error::unsupported(
-                OP,
-                "raw uploads cannot be captured in a CUDA graph",
-            ));
-        }
-        Ok(stream)
-    }
-
     /// A non-waiting scope transfers all its copies to one stream-ordered
     /// release. This also protects outstanding copies during unwinding.
     pub(super) fn defer_uploads(&mut self) -> Result<()> {
@@ -151,7 +136,7 @@ impl RawExec<'_, '_> {
         // On a driver failure with no proof of completion, keep the sources
         // allocated. Freeing them here could race an already submitted DMA.
         let data = Box::into_raw(Box::new(pending));
-        let stream = self.upload_stream()?;
+        let stream = self.transfer_stream(OP)?;
         // SAFETY: this single-use callback runs after every preceding copy on
         // this stream and takes sole ownership of the host allocations.
         unsafe { driver::stream::launch_host_function(stream, release, data.cast()) }

@@ -679,25 +679,20 @@ impl IntervalSampler {
         &self,
         backend: &mut B,
     ) -> Result<IntervalResults, String> {
-        let g = self.geom;
-        let mut out = IntervalResults {
-            ele: vec![0; g.walkers * self.slots.ele],
-            pf: vec![0.0; g.walkers * self.slots.pf],
-            aw: vec![0; g.walkers],
-            logip: vec![0.0; g.walkers],
-        };
+        let walkers = self.geom.walkers;
         with_raw_exec(backend, "mvmc.interval.download_all", |exec| {
-            // SAFETY: each destination has exactly the resident buffer's element count.
-            unsafe {
-                exec.download(&mut out.ele, exec.ptr(&self.ele)?)?;
-                exec.download(&mut out.pf, exec.ptr(&self.pf)?)?;
-                exec.download(&mut out.aw, exec.ptr(&self.aw)?)?;
-                exec.download(&mut out.logip, exec.ptr(&self.logip)?)?;
-            }
-            Ok(())
+            let mut ele = vec![0; walkers * self.slots.ele];
+            let mut aw = vec![0; walkers];
+            // SAFETY: one complete i32 electron column per walker.
+            unsafe { exec.download(&mut ele, exec.ptr(&self.ele)?)? };
+            // The slot width includes both lanes for complex Pfaffians.
+            let pf = exec.download_f64(&self.pf, walkers * self.slots.pf)?;
+            // SAFETY: one i32 accepted-move count per walker.
+            unsafe { exec.download(&mut aw, exec.ptr(&self.aw)?)? };
+            let logip = exec.download_f64(&self.logip, walkers)?;
+            Ok(IntervalResults { ele, pf, aw, logip })
         })
-        .map_err(|e| e.to_string())?;
-        Ok(out)
+        .map_err(|e| e.to_string())
     }
 
     /// Download walker `w`'s resident sampling state after an interval run: configuration,

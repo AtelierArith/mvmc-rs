@@ -1153,7 +1153,27 @@ fn resident_tenferro_products_preserve_opt_results_and_device_status() {
                 (0, 0, 1)
             );
             eprintln!("{tag} tenferro={tenferro} fail={fail}, 16 walkers and 2 updates: {elapsed:?}, {traffic:?}");
-            state.result(&mut engine)
+
+            // Measure the result scope separately from the resident steps.
+            // A failed factorization must stop after the i32 status word.
+            let before = raw_exec_counters();
+            let start = std::time::Instant::now();
+            let result = state.result(&mut engine);
+            let elapsed = start.elapsed();
+            let traffic = raw_exec_counters() - before;
+            let payload = (state.steps + state.model.sr_dimension()) as u64 * 8;
+            assert_eq!(
+                traffic,
+                RawExecCounters {
+                    scopes: 1,
+                    download_calls: if fail { 1 } else { 3 },
+                    download_bytes: if fail { 4 } else { 4 + payload },
+                    synchronizations: if fail { 2 } else { 4 },
+                    ..Default::default()
+                }
+            );
+            eprintln!("{tag} tenferro={tenferro} fail={fail} result: {elapsed:?}, {traffic:?}");
+            result
         };
         // Warm both paths before recording the compared resident updates.
         run(true, false).unwrap();
