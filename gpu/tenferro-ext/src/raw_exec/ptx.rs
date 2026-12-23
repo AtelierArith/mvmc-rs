@@ -12,22 +12,9 @@ use cudarc::driver::{result as driver, sys};
 use tenferro_gpu::cuda::{raw::CudaResourceGuard, CudaRuntime, CudaRuntimeIdentity};
 use tenferro_tensor::{Error, Result};
 
-use super::{backend, current_context, driver_error, Arg, RawExec};
+use super::{backend, driver_error, require_current, Arg, RawExec};
 
 const MODULE: &str = "RawExec::module";
-
-// A nested session on another device temporarily changes the calling
-// thread's context. Tenferro holds the runtime's non-reentrant submission
-// lock here, so with_current_context cannot reactivate the outer session.
-fn require_current(owner: sys::CUcontext, op: &'static str) -> Result<()> {
-    if current_context()? != owner {
-        return Err(Error::runtime_state(
-            op,
-            "the PTX owner's CUDA context is not current",
-        ));
-    }
-    Ok(())
-}
 
 /// CUDA driver attributes of the compiled function on this device. Static
 /// shared bytes are additional to the dynamic bytes specified at launch.

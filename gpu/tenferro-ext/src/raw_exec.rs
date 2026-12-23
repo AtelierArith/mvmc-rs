@@ -125,6 +125,19 @@ fn current_context() -> tenferro_tensor::Result<driver_sys::CUcontext> {
         .ok_or_else(|| Error::runtime_state(OP, "no current CUDA context"))
 }
 
+// A nested session on another device temporarily changes the calling
+// thread's context. Tenferro holds the runtime's non-reentrant submission
+// lock here, so with_current_context cannot reactivate the outer session.
+fn require_current(owner: driver_sys::CUcontext, op: &'static str) -> tenferro_tensor::Result<()> {
+    if current_context()? != owner {
+        return Err(Error::runtime_state(
+            op,
+            "the owning CUDA context is not current",
+        ));
+    }
+    Ok(())
+}
+
 /// Resident tensor storage with the logical byte length seen by kernels.
 pub struct DeviceBuffer {
     storage: Tensor,
