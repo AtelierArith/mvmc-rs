@@ -139,7 +139,7 @@ buffer is too short. The two spare columns are optional.
 > - Rust: `with_storage` — `crates/mvmc-core/src/state.rs:478`
 > - Rust: `weight_average_sr_opt` — `crates/mvmc-core/src/average.rs:46`
 > - Rust: `weight_average_sr_opt_real` — `crates/mvmc-core/src/average.rs:63`
-> - Rust: `reduce_accumulators` — `crates/mvmc-core/src/run.rs:2161`
+> - Rust: `reduce_accumulators` — `crates/mvmc-core/src/run.rs:2279`
 > - Parity: CG allocates linear moment storage following C 1.5.0 `setmemory.c` and `average.c`. For reweighting, the first moment uses the extra factor $\sqrt{w_s}$ from the stored constant component. Skipped samples retain zero columns.
 
 ## 5.4 Conjugate-gradient solver (`NSRCG = 1`)
@@ -238,9 +238,9 @@ the input of a later PhysCal run ([chapter 6](06-theory-observables-lanczos.md),
 > - C: `VMCParaOpt` — `extern/mVMC-1.4.0/src/mVMC/vmcmain.c:333`
 > - C: `StoreOptData` — `extern/mVMC-1.4.0/src/mVMC/avevar.c:82`
 > - C: `OutputOptData` — `extern/mVMC-1.4.0/src/mVMC/avevar.c:94`
-> - Rust: `vmc_para_opt_timed` — `crates/mvmc-core/src/run.rs:1170`
-> - Rust: `vmc_para_opt` — `crates/mvmc-core/src/run.rs:1149`
-> - Rust: `run_para_opt_from_namelist` — `crates/mvmc-core/src/run.rs:1548`
+> - Rust: `vmc_para_opt_timed` — `crates/mvmc-core/src/run.rs:1571`
+> - Rust: `vmc_para_opt` — `crates/mvmc-core/src/run.rs:1550`
+> - Rust: `run_para_opt_from_namelist` — `crates/mvmc-core/src/run.rs:1955`
 > - Rust: `store_opt_data` — `crates/mvmc-core/src/io.rs:21`
 > - Rust: `output_opt_data` — `crates/mvmc-core/src/io.rs:616`
 > - Parity: the window is `step >= NSROptItrStep - NSROptItrSmp`; Rust rejects `NSROptItrSmp > NSROptItrStep` up front ("nsteps must be >= nsmp", `validate_optimization_window`, `run.rs:1638`). The standard-deviation formula is `sqrt(var/(n-1))` of `creal(data*conj(data))` in both. The `--nsteps`/`--nsmp` command-line overrides change `NSROptItrStep`/`NSROptItrSmp` for the window.

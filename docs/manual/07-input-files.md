@@ -191,7 +191,7 @@ Both definitions have two consecutive five-line headers. The `BF` file takes `NB
 ## 7.4 Initial parameter values
 
 Initial values come from three sources, applied in this order (C: `InitParameter`, `ReadInitParameter`, `ReadInputParameters`;
-Rust: the "init → initial.def → In\*.def → sync" order stated at `crates/mvmc-core/src/run.rs:1684`):
+Rust: the "init → initial.def → In\*.def → sync" order stated at `crates/mvmc-core/src/run.rs:2089`):
 
 1. **Random initialization** of the optimized RBM and Slater parameters ([3.7](03-theory-wavefunction.md#37-initial-values-and-synchronization)).
 2. An **initial parameter file** in the format of `zqp_opt.dat` (a header of 6 floats and 3 floats per parameter; the last

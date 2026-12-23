@@ -89,22 +89,39 @@ fn agreed_result<T>(result: Result<T, String>, failed: bool, operation: &str) ->
     result
 }
 
-/// Include a branch choice in the existing error agreement. The two counts
-/// (yes, no) span the full reduction communicator, including all sampling groups.
-fn collective_choice<T, R: Reducer + ?Sized>(
-    result: Result<T, String>,
-    choice: bool,
+/// Agree on loop control in the same reduction as local validation. A rank
+/// leaving the loop early would enter the output agreement during sampling.
+fn agree_optimization_schedule<R: Reducer + ?Sized>(
+    validation: Result<bool, String>,
+    skip_sr: bool,
+    nsteps: i64,
     reducer: &R,
-    operation: &str,
-) -> Result<(T, [i64; 2]), String> {
-    let mut status = [
-        i64::from(result.is_err()),
-        i64::from(choice),
-        i64::from(!choice),
-    ];
+) -> Result<bool, String> {
+    let mut status = [0_i64; 3 + 2 * 4];
+    status[0] = i64::from(validation.is_err());
+    status[1] = i64::from(skip_sr);
+    status[2] = i64::from(!skip_sr);
+    // Split the count into four 16-bit pieces. Even the sum of squares
+    // fits i64 for i32::MAX MPI ranks. Keep the same shape on local error.
+    for (index, pair) in status[3..].as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        let part = (nsteps >> (16 * index)) & 0xffff;
+        *pair = [part, part * part];
+    }
     reducer.allreduce_sum_i64(&mut status);
-    let [failed, yes, no] = status;
-    Ok((agreed_result(result, failed != 0, operation)?, [yes, no]))
+    let [failed, skip, run, ..] = status;
+    let all_complex = agreed_result(validation, failed != 0, "optimization validation")?;
+    if skip != 0 && run != 0 {
+        return Err("skip_sr must be the same on every optimization rank".into());
+    }
+    // Each piece has zero variance iff all ranks supplied the same value.
+    // Comparing each local value with the mean could let one rank proceed.
+    let ranks = i128::from(skip + run);
+    for &[sum, sum_squares] in status[3..].as_chunks::<2>().0 {
+        if i128::from(sum).pow(2) != ranks * i128::from(sum_squares) {
+            return Err("nsteps must be the same on every optimization rank".into());
+        }
+    }
+    Ok(all_complex)
 }
 
 /// C-compatible parser default when `RndSeed` is omitted. Zero is a
@@ -1523,6 +1540,9 @@ pub struct OptimizationOptions<'a> {
 
 /// Run `nsteps` SR steps starting from `data` and the seeded `rng`.
 ///
+/// All ranks in the optimization communicator must agree on `NSROptItrStep`
+/// and `skip_sr`, including ranks in different sampling groups.
+///
 /// Real and complex sz-conserved models and complex AP/P FSZ models use
 /// their corresponding drivers. Runtime validation rejects unported
 /// features before sampling; a failed SR step returns an error before
@@ -1557,7 +1577,7 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
     mut options: OptimizationOptions<'_>,
     timer: &mut CTimer<TIMED>,
 ) -> Result<(), String> {
-    let (all_complex, [skip, run]) = collective_choice(
+    let all_complex = agree_optimization_schedule(
         crate::validation::validate_sr_controls(&data.modpara)
             .and_then(|()| crate::validation::validate_reducer_rank(data, reducer))
             .and_then(|()| crate::validation::validate_para_opt(data))
@@ -1575,12 +1595,9 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
                 get_all_complex_flag(data)
             }),
         options.skip_sr,
+        data.modpara.nsr_opt_itr_step,
         reducer,
-        "optimization validation",
     )?;
-    if skip != 0 && run != 0 {
-        return Err("skip_sr must be the same on every optimization rank".into());
-    }
     warn_twist_lattice_dimensions(data, reducer);
     let mut run_files: Option<crate::output_files::RunFiles> = None;
     let n_steps = data.modpara.nsr_opt_itr_step.max(0) as usize;
@@ -1895,7 +1912,7 @@ impl InitialDef {
 /// Configuration for the namelist runner. Actual numerical mode comes from inputs.
 #[derive(Debug, Clone)]
 pub struct RunConfig {
-    /// Positive number of optimization steps.
+    /// Positive number of optimization steps, identical across optimization ranks.
     pub nsteps: i64,
     /// Sanity label: `real`, `cmp` or `fsz`; does not override input mode.
     pub mode: String,
@@ -2192,8 +2209,10 @@ fn optimization_output_directory<R: Reducer + ?Sized>(
             .map(Some)
             .map_err(|error| error.to_string())
     })();
-    let (local, [requests, _]) =
-        collective_choice(local, needs_path, reducer, "optimization output directory")?;
+    let mut status = [i64::from(local.is_err()), i64::from(needs_path)];
+    reducer.allreduce_sum_i64(&mut status);
+    let [failed, requests] = status;
+    let local = agreed_result(local, failed != 0, "optimization output directory")?;
     if requests == 0 {
         return local.ok_or_else(|| "missing local output directory".into());
     }

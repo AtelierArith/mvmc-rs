@@ -67,7 +67,7 @@ With [BackFlow](../BACKFLOW.md), the pairing orbitals depend on the electron con
 > **Implementation**
 > - C: `ReadInputParameters` — `extern/mVMC-1.4.0/src/mVMC/readdef.c:1443`
 > - Rust: `projection_layout` — `crates/mvmc-expert-parsers/src/types.rs:1317`
-> - Rust: `accumulate_observables_local` — `crates/mvmc-core/src/run.rs:2617`
+> - Rust: `accumulate_observables_local` — `crates/mvmc-core/src/run.rs:2636`
 > - Parity: Rust reserves the *declared* widths for each block even when the definition file lists fewer rows (the "sparse projection" rule, `ProjectionLayout` docs). The FSZ main-calculation places the Slater derivatives immediately after the projection block (no RBM slot), the normal path reserves all RBM slots first (`run.rs:2616-2636`).
 
 ## 3.2 The Pfaffian pair-product part
@@ -175,7 +175,7 @@ real and imaginary parts are $2N_{\rm para}$ independent real variables
 
 > **Implementation**
 > - C: `ReadInputParameters` (sets `AllComplexFlag`) — `extern/mVMC-1.4.0/src/mVMC/readdef.c:1443`
-> - Rust: `get_all_complex_flag` — `crates/mvmc-core/src/run.rs:1925`
+> - Rust: `get_all_complex_flag` — `crates/mvmc-core/src/run.rs:2392`
 > - Rust: `all_complex_flag` — `crates/mvmc-expert-parsers/src/utils/parameter_init.rs:23`
 > - Parity: real-mode runs hold `SlaterElm_real`/`InvM_real`/`PfM_real` copies in C; Rust keeps real buffers (`pf_m_real`, `sr_opt_oo_real`, ...) and a complex shadow where the shared code needs it.
 
@@ -325,7 +325,7 @@ the full complex ratio `RBMRatio` multiplies the amplitude ratio. `NBlockSize_RB
 > - Rust: `log_rbm_ratio` — `crates/mvmc-core/src/sampling/rbm.rs:460`
 > - Rust: `log_rbm_val` — `crates/mvmc-core/src/sampling/rbm.rs:553`
 > - Rust: `log_cosh_stable` — `crates/mvmc-core/src/sampling/rbm.rs:454`
-> - Parity: the C code evaluates `clog(ccosh(theta))` and `cexp` per hidden neuron (`rbm.c:30-60`); Rust uses a numerically stable `log_cosh_stable`, so large $|\operatorname{Re}\theta|$ can differ from `clog(ccosh)` at round-off level. The Metropolis exponent adds the RBM term in the left-associative order `(proj + rbm.re + ip_new.re) - ip_old.re` (`metropolis.rs:41`, test `rbm_acceptance_preserves_julia_left_associative_log_additions`). The RBM block parsers reject "archived sparse" RBM definitions before output (`crates/mvmc-core/src/run.rs:1670` test `public_runner_rejects_archived_sparse_rbm_definitions_before_output`).
+> - Parity: the C code evaluates `clog(ccosh(theta))` and `cexp` per hidden neuron (`rbm.c:30-60`); Rust uses a numerically stable `log_cosh_stable`, so large $|\operatorname{Re}\theta|$ can differ from `clog(ccosh)` at round-off level. The Metropolis exponent adds the RBM term in the left-associative order `(proj + rbm.re + ip_new.re) - ip_old.re` (`metropolis.rs:41`, test `rbm_acceptance_preserves_julia_left_associative_log_additions`). The RBM block parsers reject "archived sparse" RBM definitions before output (`crates/mvmc-core/src/run/mode_tests.rs:34` test `public_runner_rejects_archived_sparse_rbm_definitions_before_output`).
 
 ## 3.7 Initial values and synchronization
 

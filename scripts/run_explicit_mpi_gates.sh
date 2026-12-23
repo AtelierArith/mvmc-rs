@@ -24,7 +24,7 @@ mkdir -p "$out"
 export OPENBLAS_CORETYPE=${OPENBLAS_CORETYPE:-HASWELL} OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
   MKL_NUM_THREADS=1 BLIS_NUM_THREADS=1
 profile=test-fast
-min_cells=${MVMC_MIN_MPI_GATE_CELLS:-102}
+min_cells=${MVMC_MIN_MPI_GATE_CELLS:-104}
 launcher=$(command -v "${MPIEXEC:-mpiexec}") || { echo 'MPI launcher not found' >&2; exit 2; }
 # CLI tests set their own working directories before launching MPI.
 export MVMC_MPI_LAUNCHER
@@ -102,6 +102,7 @@ protocol_tests=(
   run::mpi_runtime_tests::cg_callback_rejects_rank_local_active_set_changes
   run::mpi_runtime_tests::mixed_output_directories_preserve_rank_local_paths
   run::mpi_runtime_tests::skip_sr_mismatch_stops_before_sampling
+  run::mpi_runtime_tests::nsteps_mismatch_stops_before_sampling
 )
 for test_name in "${protocol_tests[@]}"; do
   if ! grep -Fxq "$test_name" <<< "${ignored_tests[mvmc_core]}"; then

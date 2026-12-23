@@ -135,6 +135,18 @@ impl Reducer for ScalingReducer {
 }
 
 #[test]
+fn equal_maximum_step_counts_fit_the_largest_mpi_communicator() {
+    let reducer = ScalingReducer {
+        world: i32::MAX as usize,
+        rank: 0,
+    };
+    // This also exercises the largest possible 16-bit sum of squares.
+    for skip_sr in [false, true] {
+        assert!(agree_optimization_schedule(Ok(true), skip_sr, i64::MAX, &reducer).unwrap());
+    }
+}
+
+#[test]
 fn sample_parallel_reduction_sums_energy_and_sr_buffers() {
     let mut state = VmcOptimizationState::zeros(2, 2, 0, 1, 1, 2, true, false);
     state.energy.wc = Complex64::new(3.0, 0.0);

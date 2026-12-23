@@ -1,5 +1,5 @@
 //! Declaration errors are preflight failures, not numerical/model evidence.
-//! Ordinary peer controls simulate agreement on validation and skip_sr.
+//! Ordinary peer controls simulate validation, skip_sr and step-count agreement.
 //! The ignored MPI control requires exactly two actual ranks.
 
 use mvmc_core::{
@@ -98,15 +98,19 @@ impl Reducer for PeerPreflight {
         panic!("numerical reduction reached after preflight failure");
     }
     fn allreduce_sum_i64(&self, status: &mut [i64]) {
-        // The optimizer votes on its branch in the same validation exchange.
-        let [failed, skip, run] = status else {
+        // The fixture requests one step on both ranks. Check the complete
+        // validation exchange before adding the peer's vote and step moments.
+        let [failed, skip, run, moments @ ..] = status else {
             panic!("unexpected integer reduction outside the explicit preflight control");
         };
         assert_eq!((*skip, *run), (0, 1));
+        assert_eq!(moments, [1, 1, 0, 0, 0, 0, 0, 0]);
         self.calls.borrow_mut().push(*failed != 0);
         *failed += i64::from(self.peer_failed);
         *skip += i64::from(self.peer_skips_sr);
         *run += i64::from(!self.peer_skips_sr);
+        moments[0] += 1;
+        moments[1] += 1;
     }
     fn rank(&self) -> usize {
         self.rank
