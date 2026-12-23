@@ -63,7 +63,7 @@ unsafe fn orientation(n: i32, i: i32, j: i32, rows: *const Prefix) -> i32 {
                 row = match row {
                     0 => i,
                     1 => j,
-                    _ => i32::from(rows.at(row - 2).read_unaligned().row),
+                    _ => i32::from(rows.at(row - 2).read().row),
                 };
             }
         }
@@ -112,7 +112,10 @@ impl<T: PfScalar> Matrix<T> {
         let (mut pf_exp, mut pf_phase) = (e, pivot.quarter_turns());
         let (mut prev, mut row) = (k, p);
         for t in 0..n - 2 {
-            rows.at(t).write_unaligned(Prefix {
+            // Scratch planes are T-aligned and even orders keep every
+            // plane stride a multiple of 16 bytes. Avoid unaligned byte
+            // stores of converted f32 values, which ptxas can corrupt.
+            rows.at(t).write(Prefix {
                 exp,
                 phase: (phase & 3) as i16,
                 row: row as i16,
@@ -196,7 +199,8 @@ impl<T: PfScalar> Matrix<T> {
             }
         }
         pf_phase = (pf_phase + orientation(n, i, j, rows)) & 3;
-        dst.cast::<Path>().write_unaligned(Path {
+        // Path is 8-byte aligned in the descriptor scratch.
+        dst.cast::<Path>().write(Path {
             g: g.max_component(),
             h: h.max_component(),
             chord: c.max_component(),
@@ -283,9 +287,9 @@ pub(in super::super) unsafe fn solve<T: PfScalar>(
     src: *const u8,
     trial: Option<T>,
 ) -> Option<T> {
-    let d = src.cast::<Path>().read_unaligned();
+    let d = src.cast::<Path>().read();
     let rows = src.cast::<Path>().at(1).cast::<Prefix>();
-    let full = rows.at(n - 3).read_unaligned();
+    let full = rows.at(n - 3).read();
     let sign = if (i32::from(full.phase) + d.chord_phase) & 2 == 0 {
         1
     } else {
@@ -348,7 +352,7 @@ pub(in super::super) unsafe fn solve<T: PfScalar>(
         put(first, last, rounded(1., -d.pivot, 2 - d.pivot_phase, 0., 0));
     }
     for r in block_range(0, n - 2) {
-        let a = rows.at(r).read_unaligned();
+        let a = rows.at(r).read();
         let i = i32::from(a.row);
         put(i, i, T::ZERO);
         let (active, x, e, t) = if r & 1 != 0 {
@@ -368,9 +372,9 @@ pub(in super::super) unsafe fn solve<T: PfScalar>(
         if r >= c {
             continue;
         }
-        let a = rows.at(r).read_unaligned();
+        let a = rows.at(r).read();
         let i = i32::from(a.row);
-        let b = rows.at(c).read_unaligned();
+        let b = rows.at(c).read();
         let j = i32::from(b.row);
         let exp = b.exp - a.exp;
         let phase = i32::from(b.phase - a.phase);
