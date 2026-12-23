@@ -1,5 +1,5 @@
 //! FP64 BLAS and resident direct solves on the raw scope's stream.
-use super::{backend, cublas, status, DevPtr, Op, RawExec};
+use super::{backend, cublas, require_current, status, DevPtr, Op, RawExec};
 use cudarc::cusolver::{result as solver, sys};
 use std::sync::Arc;
 use tenferro_gpu::cuda::CudaRuntime;
@@ -87,6 +87,9 @@ impl RawExec<'_, '_> {
     }
 
     fn solver(&self) -> tenferro_tensor::Result<Arc<Solver>> {
+        // Session::resource inserts a newly created handle before set_stream
+        // can fail. Check the owner before creation and before rebinding a hit.
+        require_current(self.context, "raw_exec::solver")?;
         let solver = Arc::clone(&*self.raw.resource(|| {
             let handle = solver::dn_create().map_err(status::solver("cusolverDnCreate"))?;
             Ok(Arc::new(Solver {
@@ -101,6 +104,8 @@ impl RawExec<'_, '_> {
     }
 
     /// Required FP64 workspace for an upper Cholesky factorization.
+    /// Returns `RuntimeState` before accessing cuSOLVER if a nested session
+    /// has made another CUDA context current.
     /// # Safety
     /// `matrix` addresses an `n*n` FP64 device matrix on this scope's context.
     pub unsafe fn dpotrf_workspace(
@@ -132,7 +137,9 @@ impl RawExec<'_, '_> {
     }
 
     /// Factor `matrix` and solve one RHS in place. Both status words stay on the
-    /// device; the consumer must inspect them before applying the update.
+    /// device. The consumer must inspect them before applying the update.
+    /// Like [`Self::dpotrf_workspace`], this requires the owner's context to
+    /// be current and returns `RuntimeState` before submission on mismatch.
     /// # Safety
     /// `matrix` is `n*n`, `rhs` is `n`, `work` has the queried FP64 workspace size,
     /// and `info` holds two device i32 words. All buffers outlive the raw scope.

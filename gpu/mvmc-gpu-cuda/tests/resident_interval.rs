@@ -1327,6 +1327,115 @@ mod ptx_test_support;
 
 #[cfg(feature = "two-gpu-tests")]
 #[test]
+#[ignore = "requires cuSOLVER on two CUDA devices with distinct primary contexts"]
+fn two_gpu_nested_solver_queries_preserve_the_owner_context() {
+    let devices = cuda_devices().unwrap();
+    let mut failures = Vec::new();
+    for (a, b) in [(0, 0), (0, 1), (1, 0)] {
+        for warm in [false, true] {
+            let mut owner = CudaEngine::open(devices[a].id()).unwrap();
+            let mut nested = CudaEngine::open(devices[b].id()).unwrap();
+            let matrix =
+                with_kernel_exec(&mut owner, "solver.matrix", |exec| exec.upload_f64(&[4.]))
+                    .unwrap();
+            let before = owner.vendor_resource_inits();
+            let traffic = raw_exec_counters();
+            let result = with_kernel_exec(&mut owner, "solver.outer", |outer| {
+                let ptr = outer.ptr(&matrix)?;
+                // SAFETY: the 1x1 matrix belongs to the outer session and
+                // survives both scopes. Only query sizes while nested.
+                let query = || unsafe { outer.dpotrf_workspace(ptr, 1) };
+                if warm {
+                    query()?;
+                }
+                with_kernel_exec(&mut nested, "solver.inner", |_| Ok(query()))
+            })
+            .unwrap();
+            assert_eq!(
+                raw_exec_counters() - traffic,
+                RawExecCounters {
+                    scopes: 2,
+                    synchronizations: 2,
+                    ..Default::default()
+                }
+            );
+            assert_eq!(nested.vendor_resource_inits(), 0);
+            let created = owner.vendor_resource_inits() - before;
+            // Distinct runtimes on the same device share its primary context.
+            let expected = if a == b {
+                result.is_ok()
+            } else {
+                matches!(
+                    result,
+                    Err(tenferro_tensor::Error::RuntimeState {
+                        op: "raw_exec::solver",
+                        ..
+                    })
+                )
+            };
+            if !expected || created != u64::from(warm || a == b) {
+                // Never run a solve on a potentially misbound cached handle.
+                failures.push((a, b, warm, result, created));
+                continue;
+            }
+
+            let (rhs, info, work, len) = with_kernel_exec(&mut owner, "solver.prepare", |exec| {
+                // SAFETY: the owner still holds the complete 1x1 matrix.
+                let len = unsafe { exec.dpotrf_workspace(exec.ptr(&matrix)?, 1)? };
+                Ok((
+                    exec.upload_f64(&[8.])?,
+                    exec.alloc_bytes(8)?,
+                    exec.alloc_f64(len)?,
+                    len,
+                ))
+            })
+            .unwrap();
+            let traffic = raw_exec_counters();
+            with_kernel_exec(&mut owner, "solver.owner", |exec| {
+                let mut status = [-1i32; 2];
+                // SAFETY: the owner context is current. Matrix and RHS
+                // each hold one f64. The queried workspace and both
+                // solver status words outlive this scope, even on error.
+                unsafe {
+                    exec.dpotrf_solve(
+                        exec.ptr(&matrix)?,
+                        exec.ptr(&rhs)?,
+                        1,
+                        exec.ptr(&work)?,
+                        len,
+                        exec.ptr(&info)?,
+                    )?;
+                    exec.download(&mut status, exec.ptr(&info)?)?;
+                }
+                assert_eq!(status, [0, 0]);
+                // sqrt(4) and both triangular divisions are exact in binary.
+                assert!((exec.download_f64(&rhs, 1)?[0] - 2.).abs() <= f64::EPSILON);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                raw_exec_counters() - traffic,
+                RawExecCounters {
+                    scopes: 1,
+                    download_calls: 2,
+                    download_bytes: 16,
+                    synchronizations: 3,
+                    ..Default::default()
+                }
+            );
+            assert_eq!(owner.vendor_resource_inits() - before, 1);
+            owner.clear_vendor_resources();
+            assert_eq!(owner.vendor_resource_stats().entries, 0);
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "unexpected solver queries {failures:?}"
+    );
+}
+
+#[cfg(feature = "two-gpu-tests")]
+#[test]
 #[ignore = "requires two CUDA devices with distinct primary contexts"]
 fn two_gpu_nested_ptx_lookups_preserve_the_owner_context() {
     use tenferro_ext::raw_exec::ModuleCacheStats;

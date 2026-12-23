@@ -139,7 +139,12 @@ scope and `device.rs`) are not vendored; see the origin commit above.
 * Since #1217, tenferro `Session::resource` stores the cuBLAS and
   cuSOLVER handles separately per engine. Both bind to the current stream.
   Kernel-only scopes skip cuBLAS, and cuSOLVER is created on the first
-  Cholesky request. Each handle retains its CUDA runtime and uses
+  Cholesky request. Both the workspace query and the solve check the
+  active CUDA context before accessing the cuSOLVER cache (#1481).
+  A nested scope on another device causes the outer request to return
+  `RuntimeState` before creating or rebinding a handle. Separate runtimes
+  using the same primary context retain separate handles.
+  Each handle retains its CUDA runtime and uses
   `with_current_context` for destruction, even after a worker-thread change.
   Finish asynchronous submissions before calling `clear_vendor_resources`.
 * The CUDA Pfaffian kernels still supply paired skew pivots, per-plane
@@ -195,6 +200,17 @@ cross-thread clearing immediately after two nonblocking scopes.
 ```sh
 CUDA_VISIBLE_DEVICES=0 cargo nextest run --manifest-path gpu/tenferro-ext/Cargo.toml \
   --locked --run-ignored only --test ptx_runtime --test-threads 1 --retries 0
+```
+
+The nested PTX and cuSOLVER checks need two devices. They exercise both
+device orders and a pair of runtimes sharing the same primary context.
+The solver test checks the workspace query on a fresh and a cached handle,
+then solves on the owning stream. Run from `gpu/mvmc-gpu-cuda`.
+
+```sh
+CUDA_VISIBLE_DEVICES=0,1 cargo nextest run --locked --features two-gpu-tests \
+  --test resident_interval --run-ignored only -E 'test(two_gpu_nested_)' \
+  --test-threads 1 --retries 0
 ```
 
 ## Full FP64 upload measurements (#1257)
