@@ -90,7 +90,7 @@ keeps the C order when selecting representative pairs and checking file records.
 | `gpu/mvmc-gpu-cuda/device/src/{resident,interval/moves,gc/endpoints}.rs` | Two-device proposal packets | Each rank owns a contiguous slice `[local QP, walker]` for real or complex fixed-particle proposals, or `[endpoint, local QP, walker]` for GC. Both devices consume the two slices in global QP order. |
 | `gpu/mvmc-gpu-cuda/device/src/opt/physcal/{lanczos,corrected,third_power,second_moments}.rs` | Resident Lanczos powers | One walker owns a contiguous column of two powers in step one or three powers in step two. Complex scalars use adjacent real and imaginary lanes. Corrected Green functions use step one only. The 4×4 shift transform uses `k + 4*j`. |
 | `gpu/mvmc-gpu-cuda/src/stabilized.rs`, `gpu/mvmc-gpu-cuda/device/src/stabilized/amplitudes.rs` | Canonical and GC stabilized Slater batches (#1103) | `pack_planes` writes complex column-major `[2L, 2L, NQP]` followed by `NQP` complex weights. `PlaneScratch::visit` reads `row + 2L * (column + 2L * qp)` in compact and streamed runs. |
-| `gpu/tenferro-ext/src/raw_exec.rs`, `raw_exec/f64_linalg.rs` | cuBLAS GEMM operands | `push_transposed` takes a column-major matrix and writes its transpose in column-major storage. The mVMC kernels do not use `push_stacked`. |
+| `gpu/tenferro-ext/src/raw_exec.rs`, `raw_exec/f64_linalg.rs` | Typed vectors and cuBLAS GEMM operands | Full transfers preserve column-major FP32, FP64 or i32 storage. Complex values use adjacent real and imaginary lanes. FP64 GEMM takes transpose flags and leading dimensions directly. |
 
 ## 4. Fixed matrices, I/O records and kernel scratch
 

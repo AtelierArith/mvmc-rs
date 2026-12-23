@@ -15,4 +15,3 @@ publish = false
 tenferro-tensor = { workspace = true }
 tenferro-gpu = { workspace = true }
 cudarc = { workspace = true, features = ["cublas", "cusolver", "curand"] }
-rayon = "1"

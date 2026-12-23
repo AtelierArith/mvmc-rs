@@ -78,23 +78,25 @@ separately.
   Neither API writes directly to a range of an existing tensor in the
   active session. Two-rank exchange keeps its event-ordered pinned copies
   because the peer can still be filling their source when they are queued.
-* `RawExec::upload_f64` and `RawExec::upload_i32` use tenferro's
+* `RawExec::upload_f32`, `RawExec::upload_f64` and `RawExec::upload_i32` use tenferro's
   `alloc_output_uninit` for a complete vector and call `assume_init` only
   after the copy is enqueued on the owning stream. Empty inputs retain the
-  zero-filled sentinel. Both paths reject graph capture before allocating. A captured
+  zero-filled sentinel. All three reject graph capture before allocating. A captured
   zero fill alone cannot initialize a sentinel for use outside the graph.
-  Use `alloc_f64` or `alloc_i32` for partial writes and scratch.
+  For partial writes and scratch use `alloc` (FP32), `alloc_f64` or `alloc_i32`.
   The CUDA test `raw_upload_retains_distinct_fp64_sources_across_waiting_scopes`
   checks immediate source reuse, early errors, source destruction and
   readback after clearing the cache.
-* `RawExec::download_f64` and `RawExec::download_i32` check the backing
+* `RawExec::download_f32`, `RawExec::download_f64` and `RawExec::download_i32` check the backing
   type, allocation layout, element count and logical length before
   calling tenferro's `Session::download_tensor` for a complete result.
   They reject graph capture before allocating staging memory.
   One successful copy accounts for one download and one stream wait.
   The wait also releases completed uploads and clears pending kernel work.
   The caller takes ownership of the column-major vector. Partial ranges
-  and existing output slices use `download`. Empty sentinels need no copy.
+  and existing output slices use `download`. Full downloads reject empty
+  sentinels. FP32 and i32 vectors have the same element width but belong
+  to distinct tensor types. A full read must match the original type.
   See the [FP64](../../docs/design/tenferro-015.md#complete-fp64-results-on-cuda-1469)
   and [interval integer](../../docs/design/tenferro-015.md#interval-integer-transfers-on-cuda-1482)
   comparisons for the staging and synchronization checks.
@@ -110,7 +112,11 @@ separately.
   Only an explicit FP64 shape can be a contraction operand. Passing the owned
   tensor as the destination lets CUDA write the product directly into it.
   Tenferro orders deallocation on the same stream.
-* `ArenaBuilder` — aligned host staging for resident weight uploads.
+* The [Pfaffian rebuild tests](../mvmc-gpu-cuda/src/pfaffian_rebuild_tests.rs)
+  transfer complete vectors in the kernel's scalar type. Complex entries
+  use adjacent real and imaginary lanes. The [single-precision controls](../mvmc-gpu-cuda/src/pfaffian_fp32_tests.rs)
+  check one input upload and three result downloads per batch (inverse,
+  Pfaffian and i32 status), with one wait per download and a final scope wait.
 * `DeviceRng` — one cuRAND library generator per owner, retaining its CUDA context
   and generating UInt32 tapes on the captured stream without host staging (#560).
 * `raw_exec_counters()` — thread-local snapshots of explicit upload/download
