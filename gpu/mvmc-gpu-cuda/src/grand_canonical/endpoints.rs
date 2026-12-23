@@ -168,20 +168,14 @@ impl GeneralGcEndpoints {
         let scratch = exec
             .alloc_f64(storage(width * (width + 2) * size_of::<Complex64>())? / size_of::<f64>())?;
         let difference = exec.alloc_bytes(storage(layout.n_proj * size_of::<i32>())?)?;
-        let device_weights = exec.alloc_f64(2 * weights.len())?;
-        let matrix = exec.alloc_f64(2 * slater.len())?;
+        let device_weights = super::upload_complex(exec, weights)?;
+        let matrix = super::upload_complex(exec, slater.as_slice())?;
         let indices = exec.alloc_bytes(std::mem::size_of_val(terms.as_slice()))?;
-        let parameters = exec.alloc_f64(params.len())?;
-        // SAFETY: each destination has the exact host table size. Complex64
-        // is a repr(C) pair of f64 values, matching Complex in device/src/pfaffian/scalar.rs.
+        // SAFETY: indices has exactly enough bytes for the packed i32 table.
         unsafe {
-            exec.upload(exec.ptr(&device_weights)?, weights)?;
-            exec.upload(exec.ptr(&matrix)?, slater.as_slice())?;
             exec.upload(exec.ptr(&indices)?, &terms)?;
-            if !params.is_empty() {
-                exec.upload(exec.ptr(&parameters)?, &params)?;
-            }
         }
+        let parameters = exec.upload_f64(&params)?;
         Ok(Self {
             orbitals,
             walkers,
