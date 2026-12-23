@@ -322,3 +322,67 @@ fn fp32_rebuild_preserves_subnormal_rank_tail_and_bridge_cofactors() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires CUDA for real and complex single-precision rebuilds"]
+fn fp32_rebuild_rounds_cycle_midpoints_and_their_neighbors() {
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let (f, t, u) = (2f64.powi(110), 2f64.powi(-40), 2f64.powi(-4));
+    let unit = 2f64.powi(-149);
+    // Before phasing row 0, B03 = -g/Pf by deletion of rows 0 and 3.
+    // Pf = f(1+uz) for row 2, plus ugh for row 3. With g = t(1+uz)
+    // times an odd integer, |B03| in units of 2^-149 is exactly half
+    // that integer on row 2. On row 3 the sign of h moves it below
+    // or above the midpoint even though f64 addition loses ugh.
+    let cases = [
+        // (u, z, g, row, h, nearest units)
+        (u, -1., t * (1. - u), 2, t, 0.),
+        (u, 1., 3. * t * (1. + u), 2, t, 2.),
+        (u, -1., 5. * t * (1. - u), 2, t, 2.),
+        (u, -1., t * (1. - u), 3, t, 0.),
+        (u, 1., t * (1. + u), 3, -t, 1.),
+        // (2^23 - 1/2)/(1+uz) is just below the first normal midpoint.
+        (
+            2f64.powi(-132),
+            2. - 2f64.powi(-23),
+            t * 16_777_215.,
+            2,
+            t,
+            8_388_607.,
+        ),
+    ];
+    for (kernel, lanes, phase) in [("pfinv_f32", 1, Z::ONE), ("pfinv_c32", 2, Z::I)] {
+        let mut a = vec![Z::ZERO; 36 * cases.len()];
+        for (plane, &(u, z, g, row, h, _)) in a.chunks_exact_mut(36).zip(&cases) {
+            skew(plane, 6, 0, 1, phase);
+            skew(plane, 6, 0, 5, phase * u);
+            skew(plane, 6, 1, 2, Z::from(g));
+            skew(plane, 6, 1, 4, Z::from(z));
+            skew(plane, 6, 2, 3, Z::from(f));
+            skew(plane, 6, row, 4, Z::from(h));
+            skew(plane, 6, 4, 5, Z::ONE);
+        }
+        let input: Vec<_> = a
+            .iter()
+            .flat_map(|z| [z.re, z.im].into_iter().take(lanes))
+            .collect();
+        let (inv, pf, status) = rebuild(&mut engine, kernel, &input, 6, lanes);
+        for (q, &(u, z, _, _, _, units)) in cases.iter().enumerate() {
+            assert_eq!(status[q], 0, "{kernel} case {q}");
+            assert!(matches_fp32(
+                &pf[q * lanes..(q + 1) * lanes],
+                phase * (f * (1. + u * z))
+            ));
+            for (i, j, sign) in [(0, 3, -1.), (3, 0, 1.)] {
+                let k = (q * 36 + i + j * 6) * lanes;
+                let got = Z::new(inv[k], if lanes == 2 { inv[k + 1] } else { 0. });
+                let want = phase.conj() * (sign * units * unit);
+                // Half a subnormal step excludes either adjacent binary32 value.
+                assert!(
+                    (got - want).norm() < 0.5 * unit,
+                    "{kernel} case {q} B({i},{j})={got:e} expected {want:e}"
+                );
+            }
+        }
+    }
+}
