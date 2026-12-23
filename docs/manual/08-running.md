@@ -229,16 +229,22 @@ PhysCal and optimization with sz-conserved, FSZ/general orbitals and any `NQPFul
 
 ### Which rank writes what
 
-Every output file is written by **world rank 0 only** (`Reducer::is_output_root`, `crates/mvmc-core/src/reducer.rs:134`; for the grouped communicator it is
-group 0, local rank 0 — the same process). Other ranks compute and take part in the reductions but never write; an explicit `--out-dir` may be
-rank-local because only the root touches it (`RunConfig` documentation, `run.rs:1516`). The same holds for the console output and for the timer files.
-Failures are agreed collectively, so a failing rank makes all ranks stop rather than hang.
+The output root writes the optimization results and timer files. In a single MPI run this is
+**world rank 0** (group 0, local rank 0 under grouped sampling). Other ranks participate in the reductions.
+
+In the Rust API, each rank can set its own `RunConfig::output_dir`. The runner creates each explicit
+directory. Ranks that omit the path receive the root's absolute path in the run summary. If the root
+also omits it, the root creates a temporary directory. The direct optimizer accepts rank-local callbacks.
+All ranks must agree on `OptimizationOptions::skip_sr`. A mismatch stops the run before sampling.
 
 > **Implementation**
 > - C: `main` (communicator split, `init_gen_rand(RndSeed+group1)`) — `extern/mVMC-1.4.0/src/mVMC/vmcmain.c:46`
 > - C: `SplitLoop` — `extern/mVMC-1.4.0/src/mVMC/splitloop.c:31`
 > - Rust: `MpiContext::split_groups` — `crates/mvmc-core/src/mpi.rs:154`
 > - Rust: `MpiContext::initialize` — `crates/mvmc-core/src/mpi.rs:70`
+> - Rust: `Reducer::is_output_root` — `crates/mvmc-core/src/reducer.rs:168`
+> - Rust: `RunConfig` — `crates/mvmc-core/src/run.rs:1897`
+> - Rust: `OptimizationOptions` — `crates/mvmc-core/src/run.rs:1511`
 > - Rust: `assign_group` — `crates/mvmc-core/src/parallel.rs:67`
 > - Rust: `partition_range` — `crates/mvmc-core/src/parallel.rs:88`
 > - Rust: `validate_sr_controls` — `crates/mvmc-core/src/validation.rs:11`

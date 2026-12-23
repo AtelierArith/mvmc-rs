@@ -4,6 +4,127 @@
 use super::*;
 use std::cell::Cell;
 
+#[test]
+#[ignore = "requires an explicit 2/4-rank MPI launch with a timeout"]
+fn mixed_output_directories_preserve_rank_local_paths() {
+    let world = crate::mpi::MpiContext::initialize().unwrap();
+    assert!(matches!(world.world_size(), 2 | 4));
+    let group = world.split_groups(2).unwrap();
+    let namelist = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/stdface/KondoChain/expected/namelist.def");
+    let last = world.rank() + 1 == world.world_size();
+    for (reducer, width) in [(&world as &dyn Reducer, 1), (&group as &dyn Reducer, 2)] {
+        let root = reducer.is_output_root();
+        // The last case also gives a non-root an explicit path while peers
+        // elsewhere in the four-rank communicator need a broadcast.
+        for explicit in [root, !root, true, false, last] {
+            let mut input = ExpertInput::parse(&namelist, false).unwrap();
+            input.data.modpara.nsplit_size = width;
+            input.data.modpara.nvmc_sample = 8;
+            let scratch = fresh_output_directory().unwrap();
+            let local = explicit.then(|| scratch.join("chosen"));
+            let config = RunConfig {
+                output_dir: local.clone(),
+                initial_def: InitialDef::None,
+                seed: Some(2),
+                nsmp: Some(1),
+                ..RunConfig::new(1, "real")
+            };
+            let summary = input.run_para_opt(config, reducer).unwrap();
+            let path = summary.output_dir;
+            if let Some(local) = &local {
+                assert_eq!(path, fs::canonicalize(local).unwrap());
+            }
+            // Only the writer and peers using its default see the output.
+            assert_eq!(path.join("zqp_opt.dat").is_file(), root || !explicit);
+            assert_eq!(summary.zvo_first_n.len(), usize::from(root));
+            world.barrier();
+            if root && !explicit {
+                fs::remove_dir_all(path).unwrap();
+            }
+            fs::remove_dir_all(scratch).unwrap();
+        }
+        // An existing regular file cannot be the requested directory. All
+        // peers must see the setup failure before any path broadcast.
+        let result = optimization_output_directory(root.then(|| namelist.clone()), reducer);
+        assert!(!reducer.any_failure(result.is_ok()), "{result:?}");
+        if !root {
+            assert_eq!(
+                result.unwrap_err(),
+                "optimization output directory failed on another MPI rank"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires an explicit 2/4-rank MPI launch with a timeout"]
+fn skip_sr_mismatch_stops_before_sampling() {
+    let world = crate::mpi::MpiContext::initialize().unwrap();
+    assert!(matches!(world.world_size(), 2 | 4));
+    let group = world.split_groups(2).unwrap();
+    let last = world.rank() + 1 == world.world_size();
+    for (reducer, cg) in [
+        (&world as &dyn Reducer, true),
+        (&group as &dyn Reducer, false),
+    ] {
+        // CG broadcasts the first DiagScale product. Grouped sampling uses direct SR.
+        for (skip_sr, mismatch) in [
+            (last, true),
+            (world.is_root(), true),
+            (true, false),
+            (false, false),
+        ] {
+            let (mut data, mut rng) = if cg {
+                (
+                    callback_tests::cg_callback_input(),
+                    Sfmt19937Rng::new(11272 + world.rank() as u32),
+                )
+            } else {
+                callback_tests::kondo_callback_input()
+            };
+            let before = crate::sync::pack_variational_parameters(&data);
+            let initial_rng = (rng.state_snapshot(), rng.words_consumed());
+            let mut state = state_from_data(&data).unwrap();
+            let dir = fresh_output_directory().unwrap();
+            let calls = Cell::new(0);
+            let mut callback = |_, _: &mut ExpertModeData, _, _| {
+                calls.set(calls.get() + 1);
+                Ok(())
+            };
+            let result = vmc_para_opt(
+                &mut data,
+                &mut state,
+                &mut rng,
+                Some(&dir),
+                reducer,
+                OptimizationOptions {
+                    skip_sr,
+                    callback: if last { Some(&mut callback) } else { None },
+                    ..Default::default()
+                },
+            );
+            // Reuse the same communicator before inspecting rank-local state.
+            let mut totals = [i64::from(result.is_err()), calls.get()];
+            reducer.allreduce_sum_i64(&mut totals);
+            if mismatch {
+                assert_eq!(totals, [world.world_size() as i64, 0]);
+                let error = result.unwrap_err();
+                assert!(error.contains("skip_sr"), "{error}");
+                assert_eq!((rng.state_snapshot(), rng.words_consumed()), initial_rng);
+                assert_eq!(crate::sync::pack_variational_parameters(&data), before);
+                assert!(state.opt_data.is_empty());
+                assert!(fs::read_dir(&dir).unwrap().next().is_none());
+            } else {
+                result.unwrap();
+                assert_eq!(totals, [0, if skip_sr { 1 } else { 2 }]);
+                assert_eq!(state.opt_data.len(), usize::from(!skip_sr));
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+}
+
 struct FaultReducer<'a> {
     inner: &'a dyn Reducer,
     fail_here: bool,

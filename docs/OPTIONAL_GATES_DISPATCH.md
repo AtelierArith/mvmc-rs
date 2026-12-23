@@ -322,14 +322,15 @@ the final table above supersedes them for this implementation only.
 
 A separate dispatch input, `explicit_mpi_gates = true` (use `family = none` to run only
 it), starts the `mpi-explicit` job. It runs the selected `mpi` integration suites and
-three core library tests at 2 and 4 ranks through `scripts/run_explicit_mpi_gates.sh`.
-The tests cover clock and runner failures, buffered SR output and changes to the
-active CG components from a callback. The integration suites include the
+five core library tests at 2 and 4 ranks through `scripts/run_explicit_mpi_gates.sh`.
+The tests cover clock and runner failures, buffered SR output, changes to the
+active CG components from a callback, mixed default and explicit output paths,
+and disagreement on `skip_sr` before sampling. The integration suites include the
 rank-wise native-C matrix (`docs/reference/c-to-julia/verification/issue-179-mpi-matrix.md`).
-Like the long ctest gate it sits outside the bounded-family ledger: not selected is NotRun,
-any failing cell or fewer cells than the enforced minimum fails the job, Julia comparisons are
-reported Unverified, and the uploaded artifact carries `provenance.txt`, `cells.txt`,
-`summary.md` and all cell logs.
+This gate sits outside the bounded-family ledger. Its status is NotRun unless selected.
+The job fails if any cell fails or the number of executed cells falls below the default
+minimum of 102. Julia comparisons are reported Unverified. The uploaded artifact carries
+`provenance.txt`, `cells.txt`, `summary.md` and all cell logs.
 
 ## CUDA gate (#420, #643)
 

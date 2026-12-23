@@ -25,10 +25,16 @@ while [[ $# -gt 0 ]]; do
             {"ignored":($scenario != "unignored")},
           "run::sr_output_tests::buffered_sr_errors_agree_before_reusing_the_communicator":
             {"ignored":true},
+          "run::mpi_runtime_tests::mixed_output_directories_preserve_rank_local_paths":
+            {"ignored":true},
+          "run::mpi_runtime_tests::skip_sr_mismatch_stops_before_sampling":
+            {"ignored":($scenario != "unignored_skip_sr")},
           "threading::tests::saved_sample_team_child": {"ignored":true}
         } }
       | if $scenario == "missing_case" then
           del(.testcases["run::sr_output_tests::buffered_sr_errors_agree_before_reusing_the_communicator"])
+        elif $scenario == "missing_path_case" then
+          del(.testcases["run::mpi_runtime_tests::mixed_output_directories_preserve_rank_local_paths"])
         elif $scenario == "duplicate" then ., .
         else . end'
     continue
@@ -72,13 +78,15 @@ reject_inventory missing_lib "missing or ambiguous test binary: mvmc-core::mvmc_
 reject_inventory duplicate "missing or ambiguous test binary: mvmc-core::mvmc_core"
 reject_inventory missing_case "missing ignored MPI test: run::sr_output_tests::buffered_sr_errors"
 reject_inventory unignored "missing ignored MPI test: run::mpi_runtime_tests::cg_callback_rejects"
+reject_inventory missing_path_case "missing ignored MPI test: run::mpi_runtime_tests::mixed_output_directories"
+reject_inventory unignored_skip_sr "missing ignored MPI test: run::mpi_runtime_tests::skip_sr_mismatch"
 
-# Only the three named tests are MPI programs in this library fixture.
+# Only the five named tests are MPI programs in this library fixture.
 PATH="$scratch:$PATH" MPIEXEC="$scratch/mpi launcher" FAKE_INVENTORY=valid \
   MVMC_MIN_MPI_GATE_CELLS=1 scripts/run_explicit_mpi_gates.sh "$scratch/valid" \
   > "$scratch/valid.log" 2>&1
 for ranks in 2 4; do
-  [[ $(grep -c "^-n $ranks .* --exact run::" "$FAKE_LAUNCHES") == 3 ]]
+  [[ $(grep -c "^-n $ranks .* --exact run::" "$FAKE_LAUNCHES") == 5 ]]
 done
 if grep -q saved_sample_team_child "$FAKE_LAUNCHES"; then
   echo "launched an unrelated library helper under MPI" >&2
