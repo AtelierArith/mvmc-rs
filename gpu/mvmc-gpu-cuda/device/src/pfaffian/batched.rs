@@ -268,12 +268,15 @@ impl<T: PfScalar> Plane<T> {
             return info;
         }
         let mut product = T::ONE;
+        // Keep ascending pivot order. The prefix may overflow or lose
+        // low bits as a subnormal even when the final product fits.
+        let mut scale = PfScale::default();
         for i in (0..n - 1).step_by(2) {
             let d = *a.at(i + (i + 1) * n);
             if info != 0 && (!d.finite() || d.score() == T::Real::ZERO) {
                 return info;
             }
-            product = product * d;
+            product = product.pf_product(d, &mut scale, i + 2 == n);
         }
         let mut odd = false;
         for i in 0..n {
@@ -333,8 +336,26 @@ impl<T: PfScalar> Plane<T> {
         sync();
     }
 
-    /// Preserve the multiply, add/subtract and divide order. Only the
-    /// exceptional retry scales a numerator that exceeded the scalar range.
+    /// Dividing by a small pivot can magnify a rounded product. Scale each
+    /// multiplicand once and the divisor twice. A product below 2^-1022
+    /// with both inputs nonzero bounds each input by 2^54. For divisors
+    /// below 2^-512, use the extra headroom so even two minimum subnormals
+    /// give a normal intermediate: -2148 + 2 * 767 = -614.
+    #[inline(always)]
+    fn tiny_step<const SUBTRACT: bool>(previous: T, edge: T, divisor: T) -> (T, T) {
+        let shift = if divisor.max_component() < ldexp(1.0, -512) {
+            767
+        } else {
+            511
+        };
+        let scale = T::from_real(ldexp(1.0, shift));
+        let product = (previous * scale) * (edge * scale);
+        let numerator = if SUBTRACT { T::ZERO - product } else { product };
+        (numerator, (divisor * scale) * scale)
+    }
+
+    /// Preserve the multiply, add/subtract and divide order. On the
+    /// exceptional retry scale a numerator that exceeded the scalar range.
     /// The scale leaves room for two real products and the right-hand side.
     #[inline(always)]
     fn solve_step<const RETRY: bool, const SUBTRACT: bool>(
@@ -351,6 +372,22 @@ impl<T: PfScalar> Plane<T> {
             previous.pivot_product(edge, *previous_numerator, previous_pivot),
         );
         *previous_numerator = numerator;
+        // With a zero RHS the next ratio may still be normal even after
+        // underflow or loss of low bits in the product (#1464). Both
+        // directions matter since a tiled solve may publish either sign.
+        let (numerator, divisor) = if T::Real::MAX_EXPONENT == f64::MAX_EXP
+            && numerator.max_component() < f64::MIN_POSITIVE
+            && rhs == T::ZERO
+            && previous != T::ZERO
+            && edge != T::ZERO
+            && divisor.max_component() < 1.0
+            && divisor != T::ZERO
+            && numerator.finite()
+        {
+            Self::tiny_step::<SUBTRACT>(previous, edge, divisor)
+        } else {
+            (numerator, divisor)
+        };
         if RETRY
             && !numerator.finite()
             && previous.finite()

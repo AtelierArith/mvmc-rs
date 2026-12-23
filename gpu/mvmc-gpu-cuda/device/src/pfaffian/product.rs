@@ -1,5 +1,5 @@
 //! A pivot product can leave binary64's range and return on a later
-//! pivot (#1455). Only the multiplying lane carries the exponents.
+//! pivot (#1455, #1464). Only the multiplying lane carries the exponents.
 //! The two components have independent scales, so a large real part
 //! cannot erase a small imaginary part or vice versa.
 
@@ -55,6 +55,17 @@ fn term(x: f64, y: f64, scale: i32) -> Term {
     }
 }
 
+// Keep normalization and ldexp out of the ordinary pivot loop. Inlining
+// them makes ptxas spill registers in the 256-thread FP64 kernel on sm_86.
+#[inline(never)]
+fn recover_real(x: f64, y: f64, scale: i32, last: bool) -> Term {
+    let mut p = term(x, y, scale);
+    if last {
+        p.value = ldexp(p.value, p.exponent);
+    }
+    p
+}
+
 impl PivotProduct for f64 {
     #[inline(always)]
     fn pf_product(self, pivot: Self, scale: &mut PfScale, last: bool) -> Self {
@@ -65,13 +76,9 @@ impl PivotProduct for f64 {
         if !self.is_finite() || !pivot.is_finite() {
             return product;
         }
-        let p = term(self, pivot, scale.re);
+        let p = recover_real(self, pivot, scale.re, last);
         scale.re = p.exponent;
-        if last {
-            ldexp(p.value, scale.re)
-        } else {
-            p.value
-        }
+        p.value
     }
 }
 

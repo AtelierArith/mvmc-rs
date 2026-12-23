@@ -24,7 +24,9 @@ unsafe fn panel_entry<T: ResidentScalar>(
 }
 
 /// With FACTOR, also produce the unit lower triangle, the n/2 paired
-/// pivots and the permutation. Otherwise these four pointers can be null.
+/// pivots and the permutation. Inspect factor_status before consuming
+/// them. A finite Pfaffian can coexist with an unusable multiplier.
+/// Without FACTOR the four output pointers can be null.
 #[expect(clippy::too_many_arguments)]
 pub(crate) unsafe fn resident_panel_pfaffian<T: ResidentScalar, const FACTOR: bool>(
     a: *mut T,
@@ -39,6 +41,7 @@ pub(crate) unsafe fn resident_panel_pfaffian<T: ResidentScalar, const FACTOR: bo
     // ResidentScalar is either one double or two adjacent doubles.
     let product = shared!(panel_product, Complex).cast::<T>();
     let mut scale = PfScale::default();
+    let mut lost = false;
     if tid() == 0 {
         *product = T::ONE;
         if FACTOR {
@@ -90,21 +93,26 @@ pub(crate) unsafe fn resident_panel_pfaffian<T: ResidentScalar, const FACTOR: bo
             }
             let d = *a.at(k + 1 + k * n);
             if tid() == 0 {
+                *product = (*product).pf_product(-d, &mut scale, k + 2 == n);
                 if FACTOR {
-                    // Combined solves retain their checked reference fallback.
-                    *product = *product * -d;
                     *diagonal.at(k / 2) = d;
-                } else {
-                    *product = (*product).pf_product(-d, &mut scale, k + 2 == n);
                 }
             }
             for r in block_range(k + 2, n) {
                 let entry = panel_entry(a, n, r, k + 1, start, k);
                 *u.at(r) = entry;
-                *tau.at(r) = *a.at(r + k * n) / d;
+                let pivot_entry = *a.at(r + k * n);
+                let ratio = pivot_entry / d;
+                *tau.at(r) = ratio;
                 if FACTOR {
-                    *lower.at(r + k * n) = -(entry / d);
-                    *lower.at(r + (k + 1) * n) = *tau.at(r);
+                    let next = entry / d;
+                    // A subsequent inverse pivot can magnify a multiplier
+                    // that underflowed. Even a nonzero subnormal can be
+                    // badly rounded, e.g. (3 * 2^-275) / 2^800.
+                    lost |= (ratio.max_component() < f64::MIN_POSITIVE && pivot_entry != T::ZERO)
+                        || (next.max_component() < f64::MIN_POSITIVE && entry != T::ZERO);
+                    *lower.at(r + k * n) = -next;
+                    *lower.at(r + (k + 1) * n) = ratio;
                 }
             }
             sync();
@@ -125,7 +133,15 @@ pub(crate) unsafe fn resident_panel_pfaffian<T: ResidentScalar, const FACTOR: bo
                 *a.at(c + r * n) = -value;
             }
         }
-        sync();
+        if FACTOR && width == 0 {
+            // Reuse the final panel barrier. The caller can retry from
+            // the original input in a different elimination order.
+            if sync_or(lost) && tid() == 0 {
+                *factor_status = -1;
+            }
+        } else {
+            sync();
+        }
     }
     let value = *product;
     sync();
