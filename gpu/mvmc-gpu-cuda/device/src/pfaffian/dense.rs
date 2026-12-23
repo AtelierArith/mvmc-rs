@@ -229,7 +229,14 @@ pub(crate) unsafe fn resident_block_pfaffian<T: ResidentScalar>(
     tau: *mut T,
     u: *mut T,
 ) -> T {
-    if T::COMPLEX && n >= 64 {
+    let exact = if let Some((pf, _)) = leaf::solve(a, null_mut(), n) {
+        Some(pf)
+    } else if T::COMPLEX && n > 4 && n & 1 == 0 && *a.at(4 + 5 * n) == T::ONE {
+        batched::cancelling_pfaffian(a, n)
+    } else {
+        None
+    };
+    let trial = if T::COMPLEX && n >= 64 {
         resident_panel_pfaffian::<T, false>(
             a,
             n,
@@ -242,7 +249,15 @@ pub(crate) unsafe fn resident_block_pfaffian<T: ResidentScalar>(
         )
     } else {
         unblocked(a, n, tau, u, null_mut())
+    };
+    // Preserve the original rounding of finite weak BackFlow trials.
+    // Only change a zero/nonzero decision proved by the input products.
+    if let Some(value) = exact {
+        if trial.finite() && trial.is_zero() != value.is_zero() {
+            return value;
+        }
     }
+    trial
 }
 pub(crate) use resident_block_pfaffian as rc_block_pfaffian;
 
@@ -467,16 +482,29 @@ pub(crate) unsafe fn resident_refactor_walker<T: ResidentScalar>(
             continue;
         }
         resident_gather(fac, rs, n, -1, -1, slater, q, n2);
-        let mut p = resident_block_pfaffian(fac, n, vec, vec.at(n));
-        let mut ok = i32::from(p.finite() && p.score() != 0.0);
-        if ok != 0 {
-            resident_gather(fac, rs, n, -1, -1, slater, q, n2);
-            ok = resident_block_inverse(fac, work, n, vec, InversePfaffian::Rebuild(&mut p));
-        }
+        let leaf = leaf::solve(fac, work, n);
+        let isolated = if leaf.is_none() && T::COMPLEX {
+            batched::sensitive_inverse(fac, work, n, vec)
+        } else {
+            None
+        };
+        let (p, mut ok, inverse) = if let Some((pf, info)) = leaf {
+            (pf, i32::from(info == 0), work)
+        } else if let Some((pf, valid)) = isolated {
+            (pf, i32::from(valid), fac)
+        } else {
+            let mut p = resident_block_pfaffian(fac, n, vec, vec.at(n));
+            let mut ok = i32::from(p.finite() && p.score() != 0.0);
+            if ok != 0 {
+                resident_gather(fac, rs, n, -1, -1, slater, q, n2);
+                ok = resident_block_inverse(fac, work, n, vec, InversePfaffian::Rebuild(&mut p));
+            }
+            (p, ok, work)
+        };
         if ok != 0 {
             ok = publish_inverse(
                 inv.at(i64::from(q) * i64::from(n) * i64::from(n)),
-                work,
+                inverse,
                 n,
                 vec,
                 slater,

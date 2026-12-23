@@ -210,6 +210,14 @@ pub(crate) trait PfReal: Copy + PartialOrd + Into<f64> {
     fn nan(self) -> bool;
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) enum IsolatedRange {
+    #[default]
+    Unresolved,
+    Overflow,
+    Singular,
+}
+
 pub(crate) trait PfScalar:
     Copy
     + PartialEq
@@ -225,6 +233,7 @@ pub(crate) trait PfScalar:
     const ZERO: Self;
     const ONE: Self;
     fn from_real(value: f64) -> Self;
+    fn wide(self) -> Complex;
     fn score(self) -> Self::Real;
     fn max_component(self) -> f64;
     #[inline(always)]
@@ -240,7 +249,36 @@ pub(crate) trait PfScalar:
         self == Self::ZERO
     }
     #[inline(always)]
-    fn axis_ratio(self, _pivot: Self) -> Option<Self> {
+    fn binary_axis(self) -> bool {
+        let k = self.max_component();
+        self.axial()
+            && k.is_finite()
+            && k >= ldexp(1., 2 - Self::Real::MAX_EXPONENT)
+            && k.to_bits().trailing_zeros() >= f64::MANTISSA_DIGITS - 1
+    }
+    #[inline(always)]
+    fn product_in_range(self, term: Self) -> bool {
+        self.axial()
+            || (term.finite()
+                && !term.axial()
+                && !term.nonzero_below(ldexp(1., 2 - Self::Real::MAX_EXPONENT)))
+    }
+    #[inline(always)]
+    fn isolated_pair(x: Self, y: Self, z: Self, w: Self) -> Option<Complex> {
+        tiny::exact_pair(x.wide(), y.wide(), z.wide(), w.wide())
+    }
+
+    #[inline(always)]
+    fn isolated_range(self, _x: Self, _y: Self, _z: Self, _w: Self) -> IsolatedRange {
+        IsolatedRange::Unresolved
+    }
+
+    #[inline(always)]
+    fn isolated_ratio(self, _pivot: Self, _binary: bool) -> Option<Self> {
+        None
+    }
+    #[inline(always)]
+    fn reflected_update(self, _x: Self, _y: Self, _pivot: Self) -> Option<Self> {
         None
     }
     fn lost_component(self, scaled: Self) -> bool;
@@ -265,6 +303,10 @@ macro_rules! scalar_types {
             type Real = $real;
             const ZERO: Self = 0.0;
             const ONE: Self = 1.0;
+            #[inline(always)]
+            fn wide(self) -> Complex {
+                rc(self as f64, 0.)
+            }
             #[inline(always)]
             fn from_real(value: f64) -> Self {
                 value as $real
@@ -314,10 +356,91 @@ macro_rules! scalar_types {
                 self.is_finite()
             }
         }
+        impl Complex<$real> {
+            // At this magnitude even the last bit of the product can be
+            // represented by the residual. Smaller nonzero products need
+            // a separate underflow proof and stay on the ordinary path.
+            #[inline(always)]
+            fn exact_product(a: $real, b: $real, rounded: $real) -> bool {
+                let digits = <$real>::MANTISSA_DIGITS;
+                a == 0.
+                    || b == 0.
+                    || (rounded.abs() >= <$real>::MIN_POSITIVE * (1_u64 << (digits + 1)) as $real
+                        && core::intrinsics::fma(a, b, -rounded) == 0.)
+            }
+
+            #[inline(always)]
+            fn exact_sum(a: $real, b: $real, expected: $real) -> bool {
+                // FastTwoSum with the larger operand first.
+                let (large, small) = if a.abs() >= b.abs() { (a, b) } else { (b, a) };
+                a + b == expected && expected - large == small
+            }
+
+            #[inline(always)]
+            fn normal_norm(self) -> bool {
+                (self.re * self.re + self.im * self.im).is_normal()
+            }
+
+            // The caller has proved a binary scale or a zero remainder.
+            #[inline(always)]
+            fn exact_shift(self, z: Self) -> Option<Self> {
+                let (s, w) = if self.im == 0.0 {
+                    (self.re, z)
+                } else {
+                    (
+                        self.im,
+                        Self {
+                            re: -z.im,
+                            im: z.re,
+                        },
+                    )
+                };
+                let r = Self {
+                    re: w.re * s,
+                    im: w.im * s,
+                };
+                (Self::exact_product(w.re, s, r.re) && Self::exact_product(w.im, s, r.im))
+                    .then_some(r)
+            }
+
+            #[inline(always)]
+            fn binary_remainder(self, other: Self) -> Option<Self> {
+                let d = self + other;
+                ((d.is_zero() || d.binary_axis())
+                    && Self::exact_sum(self.re, other.re, d.re)
+                    && Self::exact_sum(self.im, other.im, d.im))
+                .then_some(d)
+            }
+
+            #[inline(always)]
+            fn complex_ratio(self, p: Self, norm: $real) -> Option<Self> {
+                // Projection is just a guess. Prove p*q = self in real
+                // arithmetic, not just after rounding the complex product.
+                let q = Self {
+                    re: (self.re * p.re + self.im * p.im) / norm,
+                    im: (self.im * p.re - self.re * p.im) / norm,
+                };
+                if !q.re.is_normal() || !q.im.is_normal() {
+                    return None;
+                }
+                let [rr, ii, ri, ir] = [p.re * q.re, p.im * q.im, p.re * q.im, p.im * q.re];
+                (Self::exact_sum(rr, -ii, self.re)
+                    && Self::exact_sum(ri, ir, self.im)
+                    && Self::exact_product(p.re, q.re, rr)
+                    && Self::exact_product(p.im, q.im, ii)
+                    && Self::exact_product(p.re, q.im, ri)
+                    && Self::exact_product(p.im, q.re, ir))
+                .then_some(q)
+            }
+        }
         impl PfScalar for Complex<$real> {
             type Real = $real;
             const ZERO: Self = Self { re: 0.0, im: 0.0 };
             const ONE: Self = Self { re: 1.0, im: 0.0 };
+            #[inline(always)]
+            fn wide(self) -> Complex {
+                rc(self.re as f64, self.im as f64)
+            }
             #[inline(always)]
             fn from_real(value: f64) -> Self {
                 Self {
@@ -335,13 +458,40 @@ macro_rules! scalar_types {
                 // while keeping the inner update off the FP64 compare units.
                 (self.re.to_bits() | self.im.to_bits()) << 1 == 0
             }
+            // Each quartet cofactor is an opposite edge, up to
+            // sign. A rounded subnormal pivot can hide true overflow.
+            // Use the exact original numerator before choosing a solve.
+            #[inline(never)]
+            fn isolated_range(self, x: Self, y: Self, z: Self, w: Self) -> IsolatedRange {
+                let wide = Self::wide;
+                let Some(pf) = Self::isolated_pair(x, y, z, w) else {
+                    return IsolatedRange::Unresolved;
+                };
+                if pf.is_zero() {
+                    return IsolatedRange::Singular;
+                }
+                let over = |v: Self| {
+                    if v.max_component() * (<$real>::MIN_POSITIVE as f64) < pf.max_component() {
+                        return false;
+                    }
+                    let q = wide(v) / pf;
+                    !(q.re as $real).is_finite() || !(q.im as $real).is_finite()
+                };
+                if over(self) || over(x) || over(y) || over(z) || over(w) {
+                    IsolatedRange::Overflow
+                } else {
+                    IsolatedRange::Unresolved
+                }
+            }
+
             #[inline(always)]
-            fn axis_ratio(self, pivot: Self) -> Option<Self> {
+            fn isolated_ratio(self, pivot: Self, binary: bool) -> Option<Self> {
                 // The projected ratio is only a candidate. Both original
                 // lanes must match exactly. Leave extreme pivots on the
                 // scaled path. See pfapack::ltl::IsolatedRank2.
                 let num = self.re.abs().max(self.im.abs());
-                if !num.is_normal() || !(pivot.re * pivot.re + pivot.im * pivot.im).is_normal() {
+                let norm = pivot.re * pivot.re + pivot.im * pivot.im;
+                if !num.is_normal() || !norm.is_normal() {
                     return None;
                 }
                 let scale = num / pivot.re.abs().max(pivot.im.abs());
@@ -364,6 +514,9 @@ macro_rules! scalar_types {
                     Self::from_axis(scale as f64, true)
                 } else if self == -rotated {
                     Self::from_axis(-scale as f64, true)
+                } else if binary {
+                    // The remaining factor is a binary shift and rotation.
+                    return self.complex_ratio(pivot, norm);
                 } else {
                     return None;
                 };
@@ -375,13 +528,66 @@ macro_rules! scalar_types {
                         scale >= 1. || (q.re / scale == pivot.re && q.im / scale == pivot.im);
                     return reversible.then_some(axis);
                 }
-                let exact = |lane: $real, rounded: $real| {
-                    lane == 0.
-                        || (rounded.abs()
-                            >= <$real>::MIN_POSITIVE * (1_u64 << (digits + 1)) as $real
-                            && core::intrinsics::fma(lane, scale, -rounded) == 0.)
+                (Self::exact_product(pivot.re, scale, q.re)
+                    && Self::exact_product(pivot.im, scale, q.im))
+                .then_some(axis)
+            }
+            // Reversal can put the exact ratio on the other side of the
+            // isolated update C + X Y/P. As in pfapack::ltl::ratios,
+            // certify the small remainder before the only rounded divide.
+            #[inline(never)]
+            fn reflected_update(self, x: Self, y: Self, p: Self) -> Option<Self> {
+                if !self.finite() || !x.finite() || !y.finite() || !p.finite() || p.is_zero() {
+                    return None;
+                }
+                // A permutation or a one-ULP change of an axial factor
+                // can defeat both ratio proofs. If C P + X Y is exact,
+                // divide it directly. This path never squares the pivot.
+                let widen = Self::wide;
+                if let Some(v) = tiny::exact_pair(widen(self), widen(p), widen(x), widen(y)) {
+                    let z = Self {
+                        re: v.re as $real,
+                        im: v.im as $real,
+                    };
+                    if widen(z) == v {
+                        if z.is_zero() {
+                            return Some(z);
+                        }
+                        let value = z / p;
+                        // A subnormal quotient can still have a finite
+                        // reciprocal. The unrounded cofactor test handles
+                        // the upper limit independently of this rounding.
+                        if value.finite() && !value.is_zero() {
+                            return Some(value);
+                        }
+                    }
+                }
+                if !self.normal_norm() || !x.normal_norm() || !y.normal_norm() || !p.normal_norm() {
+                    return None;
+                }
+                let (num, den) = if x.binary_axis() {
+                    // Q = Y/C gives C (P + X Q)/P.
+                    let q = y.isolated_ratio(self, true)?;
+                    let d = p.binary_remainder(x.exact_shift(q)?)?;
+                    (d.exact_shift(self)?, p)
+                } else if self.binary_axis() {
+                    // Q = P/Y gives (C Q + X)/Q.
+                    let q = p.isolated_ratio(y, true)?;
+                    if !q.normal_norm() {
+                        return None;
+                    }
+                    (self.exact_shift(q)?.binary_remainder(x)?, q)
+                } else {
+                    return None;
                 };
-                (exact(pivot.re, q.re) && exact(pivot.im, q.im)).then_some(axis)
+                if num.is_zero() {
+                    return Some(<Self as PfScalar>::ZERO);
+                }
+                if !num.normal_norm() {
+                    return None;
+                }
+                let value = num / den;
+                value.normal_norm().then_some(value)
             }
             #[inline(always)]
             fn max_component(self) -> f64 {

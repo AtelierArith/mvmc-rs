@@ -522,12 +522,7 @@ impl ProposalBlocks {
 /// The lower-first colmat reduction changes a trial decision even with
 /// identity padding at n >= 64 (see the #1356 audit).
 fn skew_pfaffian(f: &mut [Complex64], pivots: &mut [pfapack::PivotIndex1Based]) -> Complex64 {
-    let mut mat = pfapack::SqMat::new(f, pivots.len());
-    if pfapack::ltl::zsktf2_partial(&mut mat, pivots).is_err() {
-        Complex64::ZERO
-    } else {
-        pfapack::utu2pfa_complex(&mat, pivots)
-    }
+    pfapack::ltl::zskpfa_trial(&mut pfapack::SqMat::new(f, pivots.len()), pivots)
 }
 
 pub(crate) fn occupied_range(

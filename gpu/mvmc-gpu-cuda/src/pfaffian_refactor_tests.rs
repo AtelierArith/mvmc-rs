@@ -9,6 +9,11 @@ use mvmc_gpu::testkit::{
 use num_complex::Complex64;
 use tenferro_ext::raw_exec::{raw_exec_counters, Arg, RawExecCounters};
 
+#[path = "pfaffian_isolated_tests.rs"]
+mod isolated;
+#[path = "pfaffian_leaf_tests.rs"]
+mod leaf;
+
 #[repr(i32)]
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {

@@ -842,7 +842,7 @@ shift must be reversible. For other scales, a fused product residual
 must vanish in each lane, and the low bit of the exact product must be
 in range. A one-step difference in an input is significant. The
 independent ZSKTF2 control A12 = −71+39i, A01 = δ−(1+4i) at
-p = 5+19i exercises the ordinary quotient with a non-axis ratio.
+p = 5+19i also covers the non-axis ratio discussed in #1521 below.
 The original A12 = 2p and A01 = δ−2 control also has Pf = δp.
 
 For the additional negative real control δ = −2⁻²⁴, the lower
@@ -875,7 +875,7 @@ ways of zeroing the other term. The factor s may be a dyadic scale
 such as 1/2, 3/2, 2 or 3. The quotient must lie on a coordinate axis.
 A reversible power-of-two shift or two zero product residuals in a
 safe exponent range prove the relation using the original lanes.
-A general complex quotient stays on the ordinary path.
+For a quotient with two nonzero components see #1521 below.
 
 The CPU tensor path keeps tenferro's division, broadcast products and
 addition and subtraction. Correct a product only at an entry whose
@@ -894,6 +894,135 @@ require the first failing row and zero-filled output on singular
 planes, and check both triangles against the analytic cofactors.
 For the device controls allow 16 binary64 epsilons relative for
 the short products and divisions, with no absolute floor.
+
+### Isolated complex quotients and panel cancellation (#1521)
+
+For p = 5+19i, Y = −71+39i and X = 1, the exact ratio q = Y/p is 1+4i.
+With A01 = δ−q, A03 = X, A12 = Y and A23 = p, Pf(A) = δp.
+Set r = 5/19 and t = 1/(19+5r). The real part r·t of the scaled
+reciprocal is one step (2⁻⁵⁹) below r/(19+5r) in the independent
+GNU ZSKTF2 control in #1475. Multiplication by Y gives q+2⁻⁵² in
+the first case and q in the second. This leaves a spurious pivot
+at δ = 0 and a relative Pfaffian error of 2⁻²⁸ at δ = ±2⁻²⁴.
+
+The scalar and tenferro CPU paths now share a proof for a single
+nonzero term with multiplier X in {1, −1, i, −i} times a normal
+power of two. First form a
+candidate q using the original Y and p. Check each of the four real
+products in p·q by a fused residual in the safe exponent range. For
+each resulting sum or difference, subtracting the larger signed
+summand from the required lane of Y must recover the smaller one
+exactly (FastTwoSum). For a nonaxial q the rotation and binary shift
+must also leave both lanes normal. Keep tenferro's tensor operations and
+leave both terms unchanged when both contribute. Check the two
+orientations, including neighbors one representable step apart,
+against all six analytic cofactors in both inverse triangles.
+
+An attached pair can trigger the scaling in #1515. With
+A34=A45=2⁻⁵⁷⁵ and A56=A67=2³⁵⁰ the two forced pairs multiply Pf
+by 2⁻²²⁵ and leave B01 unchanged. A shift of +320 on row 3 turns
+X into 2³²⁰X and the quotient into 2⁻³²⁰q. The scaled cancellation
+must give the same zero or signed perturbation as the original one.
+
+At orders 64 and 128, the lower panel in colmat can instead start
+with the large complex pair. For A01 = 1+δ, A02 = p, A13 = 1 and
+A23 = p, that order must recover 1−(1+δ)p/p = −δ. A small error in the
+reciprocal is magnified by cancellation. The combined solver still
+uses colmat `pfaffian_inverse` first. Its existing sensitivity pass
+checks for axial powers of two that could amplify a perturbation.
+If an exact isolated term reduces the magnitude below both operands,
+check the resulting local pair Rᵢⱼ. Keep colmat when Rᵢⱼ Bⱼᵢ is
+within the original eight epsilons of one. Other couplings can make
+that local check inconclusive. The C-compatible and FSZ samplers then
+retry in upper order before publishing either output. The actual
+pivot determines singularity.
+
+The opt-in Turbo upper kernel has a different product order and
+retains its previous dispatch. The direct panel check still covers
+the h² term for the negative real control in #1475.
+
+A short unit chain of even order may connect to either end of the
+four-row block through a single edge of weight `t`. Any perfect
+matching uses only edges within the blocks. The Pfaffian is therefore
+independent of `t`. In the inverse, entries crossing the cut are
+linear in `t`, and entries crossing two cuts acquire both factors.
+Eliminating a large pivot first can round a connecting term to zero
+even when the final inverse component is representable. Multiplying
+back by a tiny Pfaffian can also round an erroneous and a correct
+cofactor to the same zero.
+
+For a verified weak link, [the host code](../crates/pfapack/src/range/balance.rs)
+uses reciprocal powers of two on alternating rows and columns of the
+chain. This keeps its internal edges and determinant factor unchanged.
+Undo each scale once on the two cross blocks. The
+[device code](../gpu/mvmc-gpu-cuda/device/src/pfaffian/isolated.rs)
+can instead detach the two chains and reconstruct the cross entries
+from A B = I, applying the larger link first. Retain the original
+pivot diagnostics for singular cases. Compare inverse components
+directly, including a link at either end and different weights on
+the two sides. Distinguish a true inverse overflow from a zero pivot.
+
+The [BackFlow decision fixture](../tests/fixtures/backflow_nodes_809/README.md)
+shows why the proposal uses a separate C-order trial. In a two-pair
+block with three entries equal to 3 and one equal to nextUp(3), the
+rounded ZSKR2 update leaves twice the pivot obtained from the exact
+numerator. This changes the sign of the log acceptance test at the
+recorded draw. Preserve the rounded trial when both updates are finite
+and nonzero. A proven zero or a correction to a spurious zero still
+takes precedence. LU preparation remains a separate step.
+
+In the [C v1.5.0 reproducer](https://github.com/tmisawa/Julia-mVMC/issues/159),
+set A01 = −2, A03 = t, A12 = 16 and A23 = 4t, with t = 2⁻¹⁰²².
+The product A12/A23 overflows, though the update is finite. Form
+(A03/A23) A12 on that column and check Pf(A)/t = 8 in real, complex
+and trial modes. The t = 2⁻¹⁰²¹ control keeps A12/A23 finite.
+
+For the [tiny-pivot cases](../tests/support/bounded_ratio.rs) the
+distinction is between a singular matrix and an inverse that is too
+large to represent. Consider `c p + x y`. If each product contains a
+nonzero factor smaller than the square root of the least normal value,
+raise one such factor in each by 2⁵¹¹. Keep this common scale in the
+cofactor check. A zero in the original precision can hide a nonzero
+numerator. Accept an exact cancellation only when the product and
+sum residuals also certify it. With two attached unit chains, test
+the cofactor after applying both link weights. Rounding an intermediate
+binary32 pivot first can hide overflow in the entry across both cuts.
+
+#### A forced pair beside a cancelling cycle
+
+Use the following nonzero upper entries, with all indices zero based.
+Set `x = 13/128`, `p = 23/128`, `y = 23·2⁵³`, `a = −13·2⁵³ + d`
+and let `r` be the binary64 value nearest to 13/23.
+
+```text
+A01 = a     A03 = −rg    A05 = x    A14 = y
+A23 = h     A34 = g      A45 = p
+```
+
+Every perfect matching contains (2,3). Thus `Pf = h(ap + xy) = hpd`
+regardless of the two links to vertex 3. Those links do enter the
+inverse. Write `z = x·2⁶⁰ − ry` using the stored value of `r`.
+For `d ≠ 0` the deletion minors give
+
+```text
+B12 = −z·2⁻⁶⁰ (g/h)/(pd)     B25 = (z−d)(g/h)/(pd)     B = A⁻¹
+```
+
+At `d = 16`, `g = 2⁶⁰`, `h = 1` we have `z = 9`, so the two
+checks on the sampler's negative inverse are `−23 B12 = 72` and
+`−23 B25/g = 56`. The [C v1.5.0 reproducer](https://github.com/tmisawa/Julia-mVMC/issues/160)
+reports 0 and 128 even with the correct Pfaffian and a successful
+status. At `d = 0` the cycle is singular. A rounded link update can
+also create a spurious pivot there.
+
+The [device solver](../gpu/mvmc-gpu-cuda/device/src/pfaffian/leaf.rs)
+verifies the forced pair, the four-cycle and the incident links before
+using these minors. Scale the links together and retain their common
+exponent until the final division. The
+[regression cases](../gpu/mvmc-gpu-cuda/src/pfaffian_leaf_tests.rs)
+move `r` by one step in either direction, which changes `z` to 32
+or −14. They include an exactly vanishing link cofactor, a permuted
+matrix, complex phase changes and nonzero pivot indices.
 
 ### Growth in a full skew update (#1451)
 

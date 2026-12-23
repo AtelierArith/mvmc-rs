@@ -104,8 +104,8 @@ impl PivotProduct for Complex<f32> {
         let im = self.im.abs() < f32::MIN_POSITIVE
             && (small_product(x.re, y.im) || small_product(x.im, y.re));
         let ordinary = self / d;
+        let wide = |v: Self| rc(v.re.into(), v.im.into());
         if (re || im) && d.max_component() < 1. && !d.is_zero() && self.finite() {
-            let wide = |v: Self| rc(v.re.into(), v.im.into());
             let q = wide(rhs) + wide(x) * wide(y);
             let num = rc(
                 if re { q.re } else { self.re.into() },
@@ -123,6 +123,14 @@ impl PivotProduct for Complex<f32> {
                 } else {
                     ordinary.im
                 },
+            }
+        } else if !ordinary.finite() && self.finite() && d.finite() && !d.is_zero() {
+            // A Smith numerator may overflow before the denominator
+            // reduces it. A true overflow survives the final conversion.
+            let value = wide(self) / wide(d);
+            Self {
+                re: value.re as f32,
+                im: value.im as f32,
             }
         } else {
             ordinary

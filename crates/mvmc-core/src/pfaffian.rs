@@ -970,6 +970,7 @@ fn solve_slater_plane<T: ScaleScalar>(
     // The upper solve destroys its input. Capture only exact constraints
     // and let the solver report its own INFO before acting on them.
     let support = InverseSupport::from_upper(n, |i, j| plane[i + j * n]);
+    let bridge = pfapack::range::BridgeScale::lift(n, plane);
     let retry = RankUpdate::prepare(n, plane);
     let original = || {
         let mut a = vec![T::default(); n * n];
@@ -982,7 +983,23 @@ fn solve_slater_plane<T: ScaleScalar>(
         Ok(pf)
     };
     let pf = match solve(plane, false) {
-        Ok(pf) => retry_rank_update(plane, retry, |a| solve(a, true).ok()).unwrap_or(pf),
+        Ok(pf) => {
+            // A growth retry below uses the reassembled, unscaled input.
+            let pf = retry_rank_update(plane, retry, |a| solve(a, true).ok()).unwrap_or(pf);
+            if let Some(scale) = bridge {
+                scale.restore(plane);
+            }
+            pf
+        }
+        Err(CalcMAllError::ZeroPivot { info, .. })
+            if !info.is_multiple_of(2)
+                && support
+                    .as_ref()
+                    .and_then(InverseSupport::overflowing_inverse_pfaffian)
+                    .is_some() =>
+        {
+            return Err(CalcMAllError::NonFinitePfaffian { qp });
+        }
         // Near f64::MAX the final product can overflow even when every
         // individual paired pivot is finite.
         Err(error)
@@ -999,7 +1016,7 @@ fn solve_slater_plane<T: ScaleScalar>(
             return Err(CalcMAllError::NonFinitePfaffian { qp });
         }
     }
-    if !support.is_some_and(|s| s.restore_finite(plane)) {
+    if !support.is_some_and(|s| s.restore_sampler_inverse(plane)) {
         return Err(CalcMAllError::NonFinitePfaffian { qp });
     }
     *pf_slot = pf;
@@ -1149,7 +1166,7 @@ pub(crate) fn rebuild_real<const NEGATIVE_INVERSE: bool>(
     if pf.has_top_exponent() && forced_pair_overflow(n_size, upper) {
         return Err(RealRebuildError::NonFinite(f64::INFINITY.copysign(pf)));
     }
-    if !InverseSupport::restore_finite_from_upper(n_size, upper, plane) {
+    if !InverseSupport::restore_finite_from_upper(n_size, upper, plane, NEGATIVE_INVERSE) {
         return Err(RealRebuildError::NonFinite(pf));
     }
     Ok(pf)
@@ -1226,7 +1243,12 @@ fn calc_m_all_plane_complex<const C_COMPAT: bool, const NATIVE_STATUS: bool>(
         ) {
             let provider = complex_provider(&mut ws.faer_complex, n_size);
             // colmat's pfaffian_inverse already rejects nonfinite components.
-            if let Ok(pf) = provider.compute(lower, plane) {
+            let combined = if C_COMPAT {
+                provider.compute(lower, plane)
+            } else {
+                provider.compute_for_turbo(lower, plane)
+            };
+            if let Ok(pf) = combined {
                 for x in plane {
                     *x = -*x;
                 }
@@ -1656,6 +1678,9 @@ fn ensure_workspace_complex(ws: &mut PfaPackWorkspace, n_size: usize) {
     debug_assert!(ws.v_t_complex.len() >= n_size - 1);
     debug_assert!(ws.pivots.len() >= n_size);
 }
+
+#[cfg(test)]
+mod isolated_tests;
 
 #[cfg(test)]
 mod tests {

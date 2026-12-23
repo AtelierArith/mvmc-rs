@@ -41,6 +41,160 @@ fn competing_pivot<T: ScaleScalar>(
     })
 }
 
+/// A reversible change to a tiny link on either side of an isolated
+/// quartet. Alternating reciprocal scales on each unit chain preserve
+/// all its edges and det(D) = 1. Their squares can overflow, so apply
+/// the congruence only to the blocks it changes.
+pub struct BridgeScale {
+    n: usize,
+    split: [usize; 2],
+    undo: [f64; 2],
+}
+
+impl BridgeScale {
+    /// Lift weak links before they can round to false separators.
+    #[inline]
+    pub fn lift<T: ScaleScalar>(n: usize, a: &mut [T]) -> Option<Self> {
+        if n < 6 || !n.is_multiple_of(2) || a.len() < n.checked_mul(n)? {
+            return None;
+        }
+        // At least one outside pair is a unit. A quartet with one
+        // missing edge must have a non-adjacent entry in its first row.
+        if !a[n].is_axis_unit() && !a[n * n - 2].is_axis_unit() {
+            return None;
+        }
+        let start = (0..=n - 4).step_by(2).find(|&i| {
+            let k = i + (i + 2) * n;
+            magnitude(a[k]) != 0. || magnitude(a[k + n]) != 0.
+        })?;
+        let split = [start, start + 4];
+        let links = split.map(|j| {
+            if j == 0 || j == n {
+                0.
+            } else {
+                magnitude(a[j - 1 + j * n])
+            }
+        });
+        if !links.into_iter().any(|x| x > 0. && x < 1.) {
+            return None;
+        }
+        let factors = Self::factors(n, |i, j| a[i + n * j], start, links)?;
+        // Each exact power of two lifts a finite link to at most one.
+        for (j, up) in split.into_iter().zip(factors) {
+            if up > 1. {
+                let k = j - 1 + j * n;
+                a[k] = a[k] * up;
+                a[k + 1 - n] = -a[k];
+            }
+        }
+        Some(Self {
+            n,
+            split,
+            undo: factors.map(f64::recip),
+        })
+    }
+
+    /// For a single link, the diagonal inverse blocks are independent
+    /// of that link and both cross blocks are linear in it. Apply the
+    /// relation at each cut, including both factors between the chains.
+    pub fn restore(self, inverse: &mut [impl ScaleScalar]) {
+        let n = self.n;
+        for (cut, undo) in self.split.into_iter().zip(self.undo) {
+            if undo == 1. {
+                continue;
+            }
+            for j in cut..n {
+                for i in 0..cut {
+                    for k in [i + j * n, j + i * n] {
+                        inverse[k] = inverse[k] * undo;
+                    }
+                }
+            }
+        }
+    }
+
+    #[cold]
+    fn factors<T: ScaleScalar>(
+        n: usize,
+        upper: impl Fn(usize, usize) -> T,
+        start: usize,
+        links: [f64; 2],
+    ) -> Option<[f64; 2]> {
+        let end = start + 4;
+        let (quartet, pf) =
+            super::cofactor::quartet(&upper, [start, start + 1, start + 2, start + 3])?;
+        let peak = quartet.into_iter().map(magnitude).fold(0., f64::max);
+        // Both a product by a tiny entry and division by a large
+        // pivot can lose a link which is normal in the input.
+        let at_risk = peak > f64::MIN_POSITIVE.sqrt().recip()
+            || quartet.into_iter().any(super::tiny_factor)
+            || links.into_iter().any(super::tiny_factor);
+        if !at_risk || !quartet.iter().any(|v| v.im != 0. && v.re != 0.) {
+            return None;
+        }
+        for j in 1..n {
+            for i in 0..j {
+                if i >= start && j < end {
+                    continue;
+                }
+                let v = upper(i, j);
+                if j > i + 1 && v.scale_components() != [0.; 2]
+                    || j == i + 1 && j != start && j != end && !v.is_axis_unit()
+                    || !v.scale_components().into_iter().all(f64::is_finite)
+                {
+                    return None;
+                }
+            }
+        }
+        let [a, b, c, d, e, f] = quartet;
+        // If c is the first pivot, keep the link below both candidates'
+        // maximum for the next (unpaired) pivot q. The two-step
+        // cancellation leaves a connection ±link*d/q to the chain
+        // (or ±link if q = ±d), whichever first pivot was chosen.
+        // If d is absent, also stay below any competing Pf(Q)/p.
+        let floor = if magnitude(d) > 0. {
+            if c.l1_norm() >= e.l1_norm().max(f.l1_norm()) {
+                magnitude(a).max(magnitude(b)).min(1.)
+            } else {
+                1.
+            }
+        } else {
+            let min = quartet
+                .into_iter()
+                .map(magnitude)
+                .filter(|&x| x > 0.)
+                .fold(1., f64::min);
+            if magnitude(pf) == 0. {
+                min
+            } else {
+                min.min(magnitude(pf) / peak)
+            }
+        };
+        // Each trailing unit pair is forced before the first quartet
+        // pivot. Its attachment has no competing pivot.
+        let factors = std::array::from_fn(|i| {
+            let link = links[i];
+            let floor = if i == 0 { floor } else { 1. };
+            if link == 0. || floor == 0. {
+                return 1.;
+            }
+            // A left attachment divided by a huge unpaired pivot
+            // can stay subnormal even after a six-bit safety margin.
+            // With a nonzero residual and no pivot competition, an
+            // exact binary link can reach one without amplifying B.
+            let unit = i == 0
+                && magnitude(pf) != 0.
+                && magnitude(d) != 0.
+                && magnitude(a).max(magnitude(b)) > f64::MIN_POSITIVE.recip() / 64.
+                && crate::ltl::ratios::binary_axis(super::cofactor::edge(&upper, start - 1, start));
+            let target = if unit { 0 } else { libm::ilogb(floor) - 6 };
+            let shift = (target - libm::ilogb(link)).clamp(0, f64::MAX_EXP - 1);
+            libm::scalbn(1., shift)
+        });
+        (factors != [1.; 2]).then_some(factors)
+    }
+}
+
 impl SkewScale {
     /// Return C = D A D and its scale only for a small, non-isolated
     /// row and a large row. Read the authoritative strict
@@ -202,10 +356,12 @@ impl SkewScale {
         upper: impl Fn(usize, usize) -> T,
     ) -> Option<(Self, Vec<T>)> {
         let n = factors.len();
+        let mut support = InverseSupport::from_upper(n, &upper)?;
+        support.neighbors.retain_unscaled_units(&factors);
         let scale = Self {
             balanced: true,
             factors,
-            support: InverseSupport::from_upper(n, &upper)?,
+            support,
         };
         let mut data = vec![T::default(); n * n];
         for j in 1..n {

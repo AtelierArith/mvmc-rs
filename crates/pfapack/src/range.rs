@@ -10,9 +10,12 @@ use num_complex::Complex64;
 
 mod balance;
 mod cofactor;
+mod neighbors;
 mod product;
 mod separator;
 mod tridiagonal;
+pub use balance::BridgeScale;
+use neighbors::NeighborSupport;
 pub(crate) use product::PivotScale;
 pub use product::{recover_tridiagonal_product, PivotProducts};
 #[cfg(feature = "faer-backend")]
@@ -204,7 +207,7 @@ fn visit_forced_edges<T: ScaleScalar>(
 #[inline]
 pub(crate) fn visit_singletons<T: ScaleScalar>(
     n: usize,
-    upper: impl Fn(usize, usize) -> T,
+    mut upper: impl FnMut(usize, usize) -> T,
     mut visit: impl FnMut(usize, usize, [f64; 2]) -> bool,
 ) -> bool {
     if n < 2 || !n.is_multiple_of(2) || n.checked_mul(n).is_none() {
@@ -278,7 +281,7 @@ fn restore_row<T: ScaleScalar>(inverse: &mut [T], n: usize, i: usize, k: usize) 
     }
 }
 
-/// Exact inverse zeros implied by the nonzero pattern of a skew matrix.
+/// Exact inverse zeros and signed units implied by a skew matrix.
 ///
 /// Capture the strict upper pattern before an in-place solve. Apply the
 /// constraints only after the solver's own failure and finite-result checks.
@@ -287,11 +290,14 @@ pub struct InverseSupport {
     overflow: bool,
     // An empty vector means no off-diagonal corrections. Otherwise n marks free rows.
     only_column: Vec<usize>,
+    links: Option<Box<crate::ltl::CoupledMinors>>,
+    neighbors: NeighborSupport,
 }
 
 impl InverseSupport {
-    /// Read at most two neighbors per row and allocate only for a
-    /// singleton. Return None for malformed dimensions, an empty row,
+    /// Read at most two neighbors per row on dense inputs. A sparse
+    /// complex cancellation may also need exact two-neighbor constraints.
+    /// Return None for malformed dimensions, an empty row,
     /// or two singleton rows supported on the same column. The solver
     /// remains responsible for checking input finiteness and diagnosing
     /// singularity.
@@ -299,7 +305,7 @@ impl InverseSupport {
     pub fn from_upper<T: ScaleScalar>(n: usize, upper: impl Fn(usize, usize) -> T) -> Option<Self> {
         let mut only_column = Vec::new();
         let mut overflow = false;
-        visit_singletons(n, upper, |j, i, edge| {
+        let neighbors = NeighborSupport::visit(n, &upper, |j, i, edge| {
             overflow |= reciprocal_overflows(edge);
             if n == 2 {
                 return true;
@@ -312,12 +318,25 @@ impl InverseSupport {
             }
             only_column[j] = i;
             true
-        })
-        .then_some(Self {
+        })?;
+        let links = if n == 6 && only_column.get(5).is_some_and(|&i| i < 6) {
+            crate::ltl::CoupledMinors::from_upper(upper).map(Box::new)
+        } else {
+            None
+        };
+        Some(Self {
+            links,
             n,
-            overflow,
+            overflow: overflow || neighbors.overflow,
             only_column,
+            neighbors,
         })
+    }
+
+    /// Return an exact Pfaffian if a forced minor proves that the
+    /// inverse overflows. A rounded zero pivot cannot prove singularity.
+    pub fn overflowing_inverse_pfaffian(&self) -> Option<Complex64> {
+        self.neighbors.overflow_pf
     }
 
     /// Restore both triangles of a compact column-major inverse whose
@@ -327,6 +346,15 @@ impl InverseSupport {
     /// inverse is supported and trailing padding is untouched.
     #[inline]
     pub fn restore_finite<T: ScaleScalar>(&self, inverse: &mut [T]) -> bool {
+        self.restore_signed(inverse, None)
+    }
+
+    /// Apply the original input's constraints to the sampler's -A⁻¹.
+    pub fn restore_sampler_inverse<T: ScaleScalar>(&self, inverse: &mut [T]) -> bool {
+        self.restore_signed(inverse, Some(true))
+    }
+
+    fn restore_signed<T: ScaleScalar>(&self, inverse: &mut [T], negative: Option<bool>) -> bool {
         let n = self.n;
         if self.overflow || inverse.len() < n * n {
             return false;
@@ -339,6 +367,10 @@ impl InverseSupport {
             if k != n {
                 restore_row(inverse, n, i, k);
             }
+        }
+        self.neighbors.restore(n, inverse, negative);
+        if let (Some(negative), Some(links)) = (negative, &self.links) {
+            links.restore_links(inverse, negative);
         }
         true
     }
@@ -362,9 +394,11 @@ impl InverseSupport {
         n: usize,
         upper: impl Fn(usize, usize) -> T,
         inverse: &mut [T],
+        negative: bool,
     ) -> bool {
-        if n > u128::BITS as usize {
-            return Self::from_upper(n, upper).is_some_and(|s| s.restore_finite(inverse));
+        if n == 6 || n > u128::BITS as usize {
+            return Self::from_upper(n, upper)
+                .is_some_and(|s| s.restore_signed(inverse, Some(negative)));
         }
         if inverse.len() < n * n {
             return false;
@@ -372,7 +406,7 @@ impl InverseSupport {
         // Mark dependent singleton columns in one machine-independent
         // bitset. No storage for the individual rows is needed here.
         let mut seen = 0u128;
-        visit_singletons(n, upper, |j, i, edge| {
+        let neighbors = NeighborSupport::visit(n, upper, |j, i, edge| {
             let bit = 1u128 << j;
             if seen & bit != 0 || reciprocal_overflows(edge) {
                 return false;
@@ -380,7 +414,13 @@ impl InverseSupport {
             seen |= bit;
             restore_row(inverse, n, j, i);
             true
-        })
+        });
+        if let Some(proof) = neighbors.filter(|s| !s.overflow) {
+            proof.restore(n, inverse, Some(negative));
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -398,7 +438,7 @@ pub fn restore_forced_zeros<T: ScaleScalar>(
     plane
         .iter()
         .all(|x| x.scale_components().into_iter().all(f64::is_finite))
-        && InverseSupport::restore_finite_from_upper(n, upper, plane)
+        && InverseSupport::restore_finite_from_upper(n, upper, plane, false)
 }
 
 // A power-of-two shift must be exactly reversible even for
@@ -447,7 +487,8 @@ impl SkewScale {
             }
         }
         let factors = factors?;
-        let support = InverseSupport::from_upper(n, |i, j| a[i + j * n])?;
+        let mut support = InverseSupport::from_upper(n, |i, j| a[i + j * n])?;
+        support.neighbors.retain_unscaled_units(&factors);
         Some(Self {
             balanced: false,
             factors,
@@ -600,6 +641,147 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_complex_support_needs_no_third_neighbor_scan() {
+        let n = 64;
+        for chain in [false, true] {
+            let reads = std::cell::Cell::new(0);
+            let support = InverseSupport::from_upper(n, |i, j| {
+                reads.set(reads.get() + 1);
+                if i + 1 == j {
+                    C::ONE
+                } else if chain {
+                    C::ZERO
+                } else {
+                    C::new(5., 19.)
+                }
+            });
+            assert!(support.is_some());
+            assert!(reads.get() <= if chain { 3 * n } else { 2 * n });
+        }
+        // A tridiagonal chain can contain both complex and axial
+        // entries. One extra diagonal scan rules out a hidden quartet.
+        let reads = std::cell::Cell::new(0);
+        let support = InverseSupport::from_upper(n, |i, j| {
+            reads.set(reads.get() + 1);
+            if i + 1 != j {
+                C::ZERO
+            } else if i % 2 == 0 {
+                C::ONE
+            } else {
+                C::new(5., 19.)
+            }
+        });
+        assert!(support.is_some());
+        assert!(reads.get() <= 4 * n);
+    }
+
+    #[test]
+    fn even_a_subnormal_third_neighbor_invalidates_the_zero_minor() {
+        let tiny = f64::from_bits(1);
+        for third in [0., tiny] {
+            // B12 = -A03/Pf. Even when A03 is nonzero, the attached
+            // tail still triggers inspection of all the candidates.
+            let upper = |i, j| match (i, j) {
+                (0, 3) => C::from(third),
+                (0, 1) => C::new(5., 19.),
+                _ if j < 4 || j == i + 1 => C::ONE,
+                _ => C::ZERO,
+            };
+            let mut a = [C::new(-0., tiny); 36];
+            let mut b = a;
+            assert!(InverseSupport::from_upper(6, upper)
+                .unwrap()
+                .restore(&mut a));
+            assert!(restore_forced_zeros(6, upper, &mut b));
+            for inv in [a, b] {
+                for index in [8, 13] {
+                    assert!(inv[index].re.is_sign_negative());
+                    assert_eq!(inv[index].im, third);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_first_superdiagonal_can_hide_a_zero_minor() {
+        let tiny = f64::from_bits(1);
+        for third in [0., tiny] {
+            // The first superdiagonal supplies two neighbors for row 1
+            // without visiting A13. B02 is zero precisely when A13 is.
+            let upper = |i, j| match (i, j) {
+                (1, 3) => C::from(third),
+                (0, 1) => C::new(5., 19.),
+                _ => C::ONE,
+            };
+            let mut a = [C::new(-0., tiny); 16];
+            let mut b = a;
+            assert!(InverseSupport::from_upper(4, upper)
+                .unwrap()
+                .restore(&mut a));
+            assert!(restore_forced_zeros(4, upper, &mut b));
+            for inv in [a, b] {
+                for index in [2, 8] {
+                    assert!(inv[index].re.is_sign_negative());
+                    assert_eq!(inv[index].im, third);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_unit_in_one_triangle_needs_a_proof_in_the_current_scale() {
+        // A01 and A23 are forced pairs. The correct B32 has magnitude
+        // 1/A23. Supply only one correct triangle and test both sampler signs.
+        for sign in [-1., 1.] {
+            for (edge, d) in [(1., 1.), (1_f64.next_up(), 1.), (1., 2.)] {
+                let upper = |i, j| match (i, j) {
+                    (2, 3) => C::from(edge),
+                    (4, 5) => C::new(5., 19.),
+                    (3, 5) => C::ONE,
+                    _ if j == i + 1 => C::ONE,
+                    _ => C::ZERO,
+                };
+                let mut shifts = vec![1.; 6];
+                shifts[2] = d;
+                let (scale, _) = SkewScale::balanced(shifts, upper).unwrap();
+                let mut inv = [C::ZERO; 36];
+                inv[2 + 3 * 6] = C::from(-sign);
+                let expected = C::from(sign / (edge * d));
+                if !expected.is_axis_unit() {
+                    inv[3 + 2 * 6] = expected;
+                }
+                assert!(scale.support.restore(&mut inv));
+                // Both branches preserve an existing value by a copy/sign flip.
+                assert_eq!(inv[3 + 2 * 6], expected);
+            }
+        }
+    }
+
+    #[test]
+    fn zero_certificates_propagate_along_chains_across_word_boundaries() {
+        let n = 130;
+        let p = C::new(5., 19.);
+        let q = C::new(1., 4.);
+        let upper = |i, j| match (i, j) {
+            (126, 127) => p,
+            (127, 129) => p * q,
+            (128, 129) => q + 2_f64.powi(-24),
+            _ if j == i + 1 || (i, j) == (126, 128) => C::ONE,
+            _ => C::ZERO,
+        };
+        // B[1,129] = 0. Each even interior row equates two odd
+        // neighbors in this column. The even ones remain nonzero.
+        let tiny = C::from(f64::from_bits(1));
+        let mut inv = vec![tiny; n * n];
+        assert!(restore_forced_zeros(n, upper, &mut inv));
+        for i in 0..126 {
+            let want = if i % 2 == 1 { C::ZERO } else { tiny };
+            assert_eq!(inv[i + 129 * n], want);
+            assert_eq!(inv[129 + i * n], want);
+        }
+    }
+
+    #[test]
     fn a_chain_reads_each_adjacent_edge_once_and_only_scans_the_endpoints() {
         let n = 32;
         let reads = std::cell::Cell::new(0);
@@ -675,9 +857,15 @@ mod tests {
         let mut finite = [C::ONE; 16];
         assert!(scale.restore(pf, &mut finite).is_none());
         assert!(!restore_forced_zeros(4, |i, j| a[i + j * 4], &mut finite));
-        // A second neighbor for both endpoints removes the proof.
+        // The second neighbors remove the singleton proof. But the two
+        // rows now share a pair of columns. Pf = -1/2 + i*2^-28, so
+        // Re(B01) = 2^1024/(1 + 2^-54) still rounds to infinity.
         a[8] = C::ONE;
         a[13] = C::ONE;
+        assert!(!restore_forced_zeros(4, |i, j| a[i + j * 4], &mut finite));
+        // Increasing just one neighbor makes Pf = -3/2 + i*2^-28.
+        // The same tiny entry and support now give a finite inverse.
+        a[13] = C::from(2.);
         assert!(restore_forced_zeros(4, |i, j| a[i + j * 4], &mut finite));
     }
 

@@ -19,8 +19,10 @@
 #[path = "rank2_real_regression.rs"]
 mod rank2_real_regression;
 
-mod ratios;
-pub use ratios::IsolatedRank2;
+mod coupled;
+pub use coupled::CoupledMinors;
+pub(crate) mod ratios;
+pub use ratios::{IsolatedRank2, PairedEntry};
 
 use num_complex::Complex64;
 
@@ -35,6 +37,8 @@ use crate::PivotIndex1Based;
 pub enum FactorizationMode {
     /// PfaPack pivot quotient and ZSKR2 column order.
     C,
+    /// Preserve the rounded ZSKR2 pivot used in a BackFlow acceptance test.
+    Trial,
     /// Scaled reciprocal and ZSKR2 updates.
     Scaled,
     /// FSZ platform quotient and ordinary ZSCAL.
@@ -122,18 +126,26 @@ pub fn zsktf2_partial(
 /// The partial factors overwrite the upper triangle. Supply one pivot per row.
 /// An odd order or zero paired pivot gives zero. The empty Pfaffian is one.
 pub fn dskpfa_upper(a: &mut SqMat<'_, f64>, pivots: &mut [PivotIndex1Based]) -> f64 {
-    skpfa_upper(a, pivots)
+    skpfa_upper(a, pivots, FactorizationMode::C)
 }
 
 /// Complex counterpart of [`dskpfa_upper`] using ZSKPFA('U', 'P') order.
 pub fn zskpfa_upper(a: &mut SqMat<'_, Complex64>, pivots: &mut [PivotIndex1Based]) -> Complex64 {
-    skpfa_upper(a, pivots)
+    skpfa_upper(a, pivots, FactorizationMode::C)
 }
 
-fn skpfa_upper<T: UpperRank2Kernel>(a: &mut SqMat<'_, T>, pivots: &mut [PivotIndex1Based]) -> T {
-    if !a.n().is_multiple_of(2)
-        || sktf2_generic::<_, true>(a, pivots, FactorizationMode::C).is_err()
-    {
+/// BackFlow proposal in the upper ZSKPFA order. A finite weak pivot enters
+/// the acceptance ratio before the separate LU preparation (#809).
+pub fn zskpfa_trial(a: &mut SqMat<'_, Complex64>, pivots: &mut [PivotIndex1Based]) -> Complex64 {
+    skpfa_upper(a, pivots, FactorizationMode::Trial)
+}
+
+fn skpfa_upper<T: UpperRank2Kernel>(
+    a: &mut SqMat<'_, T>,
+    pivots: &mut [PivotIndex1Based],
+    mode: FactorizationMode,
+) -> T {
+    if !a.n().is_multiple_of(2) || sktf2_generic::<_, true>(a, pivots, mode).is_err() {
         return T::pfaf_zero();
     }
     // dskpfa.f:170 and zskpfa.f:179 apply the permutation sign immediately
@@ -228,6 +240,12 @@ fn sktf2_unscaled<T: UpperRank2Kernel, const PARTIAL: bool>(
     // version uses 1-based `k`; in 0-based Rust the loop runs over
     // `k0 = n-1 ..= 1` so `kk0 = k0 - 1` is the row/col to swap with kp.
     let mut k0 = n; // sentinel; we decrement at the top of the loop
+    let mut pending: Option<PairedEntry> = None;
+    let mut coupled = if !PARTIAL && n == 6 {
+        CoupledMinors::from_upper(|i, j| a.get(i, j))
+    } else {
+        None
+    };
     while k0 > 1 {
         k0 -= 1;
         if PARTIAL && k0.is_multiple_of(2) {
@@ -254,6 +272,7 @@ fn sktf2_unscaled<T: UpperRank2Kernel, const PARTIAL: bool>(
         }
 
         if colmax == 0.0 {
+            pending = None;
             // Column is zero -- record INFO if first time, set pivot to
             // kk0 (no swap), continue the outer loop.
             if info.is_none() {
@@ -303,11 +322,20 @@ fn sktf2_unscaled<T: UpperRank2Kernel, const PARTIAL: bool>(
             let data = a.as_mut_slice();
             // Only a reciprocal overflow affects all columns. A finite
             // reciprocal can still overflow on an individual Y entry.
-            if colmax < f64::MIN_POSITIVE && !alpha.finite() {
+            let keep = if colmax < f64::MIN_POSITIVE && !alpha.finite() {
                 update_bounded_pivot(data, lda, kk0, k0, pivot, mode);
+                None
             } else {
-                T::update_rank2(data, lda, kk0, k0, alpha, mode);
+                let keep = T::update_rank2(data, lda, kk0, k0, alpha, mode, None);
                 T::scale_column(&mut data[col_k0..col_k0 + kk0], alpha, mode);
+                keep
+            };
+            if let Some(entry) = pending {
+                entry.restore(kp, data, lda);
+            }
+            pending = keep;
+            if let Some(proof) = &mut coupled {
+                proof.restore(kk0, kp, pivot, data, lda);
             }
         }
     }
@@ -331,13 +359,20 @@ fn update_bounded_pivot<T: UpperRank2Kernel>(
     mode: FactorizationMode,
 ) {
     let start = k0 * lda;
-    for x in &mut data[start..start + kk0] {
+    let x = &mut data[start..start + kk0];
+    // Isolated cancellations prove C*p + X*Y from the input. Substituting
+    // X/p divides twice, and using a unit denominator loses the rounding
+    // error in X/p. Only this exceptional complex path needs a copy.
+    let original = (T::CHECK_ISOLATED && kk0 > 1 && !matches!(mode, FactorizationMode::Turbo))
+        .then(|| x.to_vec());
+    for x in x {
         *x = x.julia_div(pivot);
     }
-    T::update_rank2(data, lda, kk0, k0, T::pfaf_one(), mode);
+    let _ = T::update_rank2(data, lda, kk0, k0, T::pfaf_one(), mode, original.as_deref());
 }
 
 trait UpperRank2Kernel: BlasScalar {
+    const CHECK_ISOLATED: bool;
     fn pivot_score(self) -> f64;
     fn ltl_alpha(pivot: Self, mode: FactorizationMode) -> Self;
     fn update_rank2(
@@ -347,11 +382,13 @@ trait UpperRank2Kernel: BlasScalar {
         k0: usize,
         alpha: Self,
         mode: FactorizationMode,
-    );
+        original_x: Option<&[Self]>,
+    ) -> Option<PairedEntry>;
     fn scale_column(data: &mut [Self], alpha: Self, mode: FactorizationMode);
 }
 
 impl UpperRank2Kernel for f64 {
+    const CHECK_ISOLATED: bool = false;
     fn pivot_score(self) -> f64 {
         self.abs()
     }
@@ -377,8 +414,10 @@ impl UpperRank2Kernel for f64 {
         k0: usize,
         alpha: Self,
         _mode: FactorizationMode,
-    ) {
+        _original_x: Option<&[Self]>,
+    ) -> Option<PairedEntry> {
         update_upper_rank2_f64_c_order(data, lda, kk0, k0, alpha);
+        None
     }
 }
 
@@ -398,6 +437,7 @@ fn upper_reciprocal(p: Complex64) -> Complex64 {
 }
 
 impl UpperRank2Kernel for Complex64 {
+    const CHECK_ISOLATED: bool = true;
     fn pivot_score(self) -> f64 {
         // BLAS IZAMAX uses the one-norm, keeping the first tie.
         self.re.abs() + self.im.abs()
@@ -406,7 +446,7 @@ impl UpperRank2Kernel for Complex64 {
         if !matches!(mode, FactorizationMode::Scaled) {
             let denom = pivot.norm_sqr();
             if denom.is_normal() {
-                if matches!(mode, FactorizationMode::C) {
+                if matches!(mode, FactorizationMode::C | FactorizationMode::Trial) {
                     return upper_reciprocal(pivot);
                 }
                 if let FactorizationMode::Fsz(divide) = mode {
@@ -425,20 +465,46 @@ impl UpperRank2Kernel for Complex64 {
         k0: usize,
         alpha: Self,
         mode: FactorizationMode,
-    ) {
+        original_x: Option<&[Self]>,
+    ) -> Option<PairedEntry> {
         if !matches!(mode, FactorizationMode::Turbo) {
             check_update_upper_rank2_args(data, lda, kk0, k0);
             let (cols, y, x) = split_update_upper_rank2_cols(data, lda, kk0, k0);
             let pivot = x[kk0];
             let (x, y) = (&x[..kk0], &y[..kk0]);
-            if let Some(ratios) = IsolatedRank2::new(x, y, pivot) {
-                update_columns(cols, lda, x, y, alpha, |i, j, a, b| {
-                    ratios.products(i, j, a, b)
-                });
+            if let Some(ratios) = IsolatedRank2::new(original_x.unwrap_or(x), y, pivot) {
+                let keep = ratios.paired_entry(|i, j| cols[i + j * lda]);
+                update_columns(
+                    cols,
+                    lda,
+                    x,
+                    y,
+                    alpha,
+                    ratios.tiny_pivot(),
+                    |i, j, c, a, b| {
+                        let terms = ratios.terms(i, j, c, a, b);
+                        if matches!(mode, FactorizationMode::Trial) {
+                            // Keep the independent skew trial's rounding whenever
+                            // both updates give finite nonzero entries. Still use
+                            // a proven correction to a false zero or singularity.
+                            let raw = (c + a) - b;
+                            let corrected = (terms.0 + terms.1) - terms.2;
+                            if raw.is_finite()
+                                && corrected.is_finite()
+                                && raw != Self::ZERO
+                                && corrected != Self::ZERO
+                            {
+                                return (c, a, b);
+                            }
+                        }
+                        terms
+                    },
+                );
+                return keep;
             } else {
-                update_columns(cols, lda, x, y, alpha, |_, _, a, b| (a, b));
+                update_columns(cols, lda, x, y, alpha, false, |_, _, c, a, b| (c, a, b));
             }
-            return;
+            return None;
         }
         for j in 0..kk0 {
             let yj = data[j + kk0 * lda];
@@ -465,6 +531,7 @@ impl UpperRank2Kernel for Complex64 {
             }
             data[j + j * lda] = Self::new(0.0, 0.0);
         }
+        None
     }
     fn scale_column(data: &mut [Self], alpha: Self, mode: FactorizationMode) {
         if matches!(mode, FactorizationMode::Scaled | FactorizationMode::Fsz(_)) {
@@ -653,7 +720,15 @@ fn update_upper_rank2_c_order_scalar<T: UpperRank2Kernel + PartialEq>(
 ) {
     check_update_upper_rank2_args(data, lda, kk0, k0);
     let (cols, y, x) = split_update_upper_rank2_cols(data, lda, kk0, k0);
-    update_columns(cols, lda, &x[..kk0], &y[..kk0], alpha, |_, _, a, b| (a, b));
+    update_columns(
+        cols,
+        lda,
+        &x[..kk0],
+        &y[..kk0],
+        alpha,
+        false,
+        |_, _, c, a, b| (c, a, b),
+    );
 }
 
 #[inline]
@@ -663,7 +738,8 @@ fn update_columns<T: UpperRank2Kernel + PartialEq>(
     x: &[T],
     y: &[T],
     alpha: T,
-    products: impl Fn(usize, usize, T, T) -> (T, T),
+    tiny_pivot: bool,
+    terms: impl Fn(usize, usize, T, T, T) -> (T, T, T),
 ) {
     // The first column has no strict upper entries.
     if let Some(diagonal) = write_cols.first_mut() {
@@ -685,15 +761,21 @@ fn update_columns<T: UpperRank2Kernel + PartialEq>(
         if !temp1.finite() {
             for i in 0..j {
                 let first = (alpha * x[i]) * y[j];
-                col_j[i] = (col_j[i] + first) - y[i] * temp2;
+                let second = y[i] * temp2;
+                let (c, add, sub) = if tiny_pivot {
+                    terms(i, j, col_j[i], first, second)
+                } else {
+                    (col_j[i], first, second)
+                };
+                col_j[i] = (c + add) - sub;
             }
             continue;
         }
         for i in 0..j {
             // dskr2.f and zskr2.f round the sum before subtracting the
             // second product. Regrouping can erase a nonzero pivot (#1422).
-            let (add, sub) = products(i, j, x[i] * temp1, y[i] * temp2);
-            col_j[i] = (col_j[i] + add) - sub;
+            let (c, add, sub) = terms(i, j, col_j[i], x[i] * temp1, y[i] * temp2);
+            col_j[i] = (c + add) - sub;
         }
     }
 }
@@ -728,6 +810,58 @@ mod tests {
             let tol = 4. * f64::EPSILON * expected.abs();
             assert!((pf - expected).abs() <= tol);
             assert!((z - expected).norm() <= tol);
+        }
+    }
+
+    #[test]
+    fn finite_trial_does_not_materialize_an_overflowing_rank_two_coefficient() {
+        // C mVMC 1.5.0 / Julia-mVMC #159. The two cases straddle
+        // overflow of A12/A23 = 4/t. Both have A03/A23 = 1/4.
+        for t in [f64::MIN_POSITIVE * 2., f64::MIN_POSITIVE] {
+            let mut real = [0.; 16];
+            real[4] = -2.;
+            real[9] = 16.;
+            real[12] = t;
+            real[14] = 4. * t;
+            let mut z = real.map(Complex64::from);
+            let mut trial = z;
+            let mut pivots = [PivotIndex1Based(0); 4];
+            let pf = dskpfa_upper(&mut SqMat::new(&mut real, 4), &mut pivots);
+            let zpf = zskpfa_upper(&mut SqMat::new(&mut z, 4), &mut pivots);
+            let trial_pf = zskpfa_trial(&mut SqMat::new(&mut trial, 4), &mut pivots);
+            // Pf = -2(4t) + 16t. Normalize before measuring the error.
+            for value in [Complex64::from(pf), zpf, trial_pf] {
+                assert!((value / t - 8.).norm() <= 8. * f64::EPSILON);
+            }
+        }
+    }
+
+    #[test]
+    fn skew_trials_keep_weak_c_pivots_but_repair_false_nodes() {
+        use Complex64 as Z;
+        let trial = |c: Z, x: Z, y: Z, p: Z| {
+            let mut a = [Z::ZERO; 16];
+            a[4] = c;
+            a[12] = x;
+            a[9] = y;
+            a[14] = p;
+            zskpfa_trial(&mut SqMat::new(&mut a, 4), &mut [PivotIndex1Based(0); 4])
+        };
+
+        // The C trial in #809 rounds the reciprocal and both products
+        // before cancellation. After its pivot swap the Pf has positive sign.
+        let z = Z::from(3.);
+        let p = 3_f64.next_up();
+        let pf = trial(z, z, -z, Z::from(p));
+        let expected = 2. * (p - 3.) * p;
+        assert!((pf - expected).norm() <= 4. * f64::EPSILON * expected);
+
+        // Y = (1+4i)P. The rounded product can create a spurious
+        // pivot at d=0 and lose the true pivot at d=-epsilon.
+        let (p, y) = (Z::new(19., 5.), Z::new(-1., 81.));
+        for d in [0., -f64::EPSILON] {
+            let pf = trial(Z::new(d - 1., -4.), Z::ONE, y, p);
+            assert!((pf - p * d).norm() <= 4. * f64::EPSILON * (p * d).norm());
         }
     }
 
@@ -887,6 +1021,24 @@ mod tests {
     }
 
     #[test]
+    fn reflected_pair_uses_the_swapped_pivot_sign_in_partial_order() {
+        let p = Complex64::new(5., 19.);
+        let q = Complex64::new(1., 4.);
+        for d in [0., 2_f64.powi(-24), -2_f64.powi(-24)] {
+            // A13 = pq wins the first pivot, so Pf = A01 A23 - A02 A13 = dp.
+            let mut a = [Complex64::ZERO; 16];
+            a[4] = p;
+            a[8] = Complex64::ONE;
+            a[13] = p * q;
+            a[14] = q + d;
+            let mut pivots = [PivotIndex1Based(0); 4];
+            let pf = zskpfa_upper(&mut SqMat::new(&mut a, 4), &mut pivots);
+            assert_eq!(pivots[2].0, 2);
+            assert!((pf - d * p).norm() <= 8. * f64::EPSILON * (d * p).norm());
+        }
+    }
+
+    #[test]
     fn isolated_products_require_an_exact_identity_in_the_ordinary_range() {
         use Complex64 as Z;
         let p = Z::new(5., 19.);
@@ -900,13 +1052,13 @@ mod tests {
         ] {
             let (xs, ys) = ([Z::ONE, x], [p, y]);
             if let Some(repair) = IsolatedRank2::new(&xs, &ys, pivot) {
-                let (result, _) = repair.products(0, 1, add, tiny);
+                let (_, result, _) = repair.terms(0, 1, Z::ZERO, add, tiny);
                 assert!((result.im - add.im).abs() <= f64::EPSILON * add.im.abs());
             }
         }
         let (xs, ys) = ([Z::ONE, Z::ZERO], [Z::ZERO, p]);
         let repair = IsolatedRank2::new(&xs, &ys, p).unwrap();
-        let (failed, _) = repair.products(0, 1, Z::from(f64::NAN), Z::ZERO);
+        let (_, failed, _) = repair.terms(0, 1, Z::ZERO, Z::from(f64::NAN), Z::ZERO);
         assert!(failed.re.is_nan());
     }
 

@@ -710,3 +710,70 @@ fn invalid_shapes_are_typed_errors() {
         Err(Error::InvalidShape(_))
     ));
 }
+
+#[path = "../../../tests/support/coupled_rank_two.rs"]
+mod coupled_rank_two;
+
+#[test]
+fn coupled_rank_two_preserves_every_cofactor_in_a_mixed_batch() {
+    fn check<T: TestScalar>(backend: Backend, phased: bool) {
+        use num_complex::Complex64 as Z;
+        let phase = if phased {
+            [Z::ONE, Z::I, -Z::ONE, -Z::I, Z::ONE, Z::I]
+        } else {
+            [Z::ONE; 6]
+        };
+        let pf_phase: Z = phase.iter().product();
+        let factor = |k: usize| phase[k % 6] * phase[k / 6];
+        let scalar = |z: Z| T::from_pair(z.re, z.im);
+        let cases = coupled_rank_two::cases();
+        let input: Vec<_> = cases
+            .iter()
+            .flat_map(|c| {
+                c.input
+                    .into_iter()
+                    .enumerate()
+                    .map(|(k, x)| scalar(factor(k) * x))
+            })
+            .collect();
+        let out = pfaffian_inverse_batched(&backend, &input, 6, 1, cases.len()).unwrap();
+        // On A' = P A P, Pf(A') = det(P) Pf(A), B' = P^-1 B P^-1.
+        // The phases are exact. Allow 16 eps for each triangular solve.
+        let tol = 16. * f64::EPSILON;
+        for (q, c) in cases.iter().enumerate() {
+            let context = format!("{backend:?} phased={phased} q={q} input={:?}", c.input);
+            let status = if c.info == 0 {
+                PlaneStatus::Ok
+            } else {
+                PlaneStatus::ZeroPivot { row: c.info }
+            };
+            assert_eq!(out.status[q], status, "{context}");
+            let pf = if c.info == 0 {
+                pf_phase * c.pf
+            } else {
+                Z::ZERO
+            };
+            assert!(
+                (out.pf[q] - scalar(pf)).modulus() <= tol * pf.norm(),
+                "{context}"
+            );
+            for (k, &v) in c.inverse.iter().enumerate() {
+                let want = if c.info == 0 {
+                    factor(k).conj() * v
+                } else {
+                    Z::ZERO
+                };
+                let got = out.inv[q * 36 + k];
+                assert!(
+                    (got - scalar(want)).modulus() <= tol * want.norm(),
+                    "{context} [{k}] {got:?} vs {want}"
+                );
+            }
+        }
+    }
+    for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+        check::<f64>(backend, false);
+        check::<Complex64>(backend, false);
+        check::<Complex64>(backend, true);
+    }
+}

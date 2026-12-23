@@ -8,6 +8,84 @@ fn fixtures() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures")
 }
 
+#[path = "../../../../tests/support/backflow_weak_trial.rs"]
+mod weak_trial;
+
+#[test]
+#[ignore = "requires CUDA for the one-packet BackFlow decision"]
+fn resident_backflow_two_sector_first_hop_accepts_the_lower_weak_trial() {
+    use super::tests::close;
+    use tenferro_ext::raw_exec::DeviceRng;
+    use weak_trial::{two_sectors, H, HOP, NEW, OLD};
+
+    let config = OptConfig {
+        walkers: Some(1),
+        interval: Some(1),
+        warmup: Some(0),
+        nsteps: 1,
+        ..Default::default()
+    };
+    let data = two_sectors();
+    let seed = data.modpara.rnd_seed as u64;
+    let model = Model::from_data(data, seed).unwrap();
+    assert!(model.real_backflow());
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let mut state = State::prepare_with_derivatives(&mut backend, model, &config, false).unwrap();
+    // Supply only the starting sites. Rebuild both planes on the device,
+    // replacing the zero placeholders before replaying the first proposal.
+    state
+        .resident
+        .sampler
+        .upload_walker(
+            &mut backend,
+            0,
+            &OLD.map(|r| r as i32),
+            &[0.; 64],
+            &[0.; 4],
+            0,
+            0.,
+        )
+        .unwrap();
+    with_raw_exec(&mut backend, "backflow.weak.rebuild", |exec| {
+        let module = crate::load_module(exec, KERNELS)?;
+        state.rebuild_all(exec, &module)
+    })
+    .unwrap();
+    let live = &mut state.resident;
+    let old = live.snapshot(&mut backend).unwrap();
+    // These dyadic products need only a few rounded operations. The
+    // absolute log bound covers four ulps of the host/device logarithms.
+    let check = |pf: &[f64], log: &[f64], p: f64, q: f64| {
+        close("Pf", pf, &[p, 0., q, 0.], 0., 8. * f64::EPSILON);
+        close("log IP", log, &[(p + q).abs().ln()], 3e-14, 0.);
+    };
+    check(&old.pf, &old.logip, -6. * H, 4. * H);
+
+    // Word 2 selects rank 1 of the vacant down sites [1,3]. Word 3 is
+    // unused for path 0. The lower-first pivot gives -3h instead of the
+    // C upper trial -2h(3+h), so the resident ratio squared is 9/4.
+    let [slot, spin, rank, draw] = HOP;
+    live.advance_with_tape(&mut backend, &[slot, spin, rank, 0, draw])
+        .unwrap();
+    let new = live.snapshot(&mut backend).unwrap();
+    assert_eq!(live.accepted(&mut backend).unwrap(), [1]);
+    assert_eq!(new.ele, NEW.map(|r| r as i32));
+    check(&new.pf, &new.logip, -3. * H, 6. * H);
+
+    // A supplied packet must not consume any of the resident XORWOW stream.
+    with_raw_exec(&mut backend, "backflow.weak.rng", |exec| {
+        assert_eq!(exec.download_i32(&live.sampler.hop_off, 1)?, [1]);
+        let mut fresh = DeviceRng::new(exec, seed)?;
+        let mut buf = exec.alloc_bytes(5 * 4)?;
+        fresh.fill_u32(exec, &mut buf, 5)?;
+        let expected = download::<u32>(exec, &buf, 5)?;
+        live.rng.fill_u32(exec, &mut buf, 5)?;
+        assert_eq!(download::<u32>(exec, &buf, 5)?, expected);
+        Ok(())
+    })
+    .unwrap();
+}
+
 #[test]
 fn resident_backflow_rejects_unimplemented_combinations() {
     let base = fixtures().join("backflow_805/inputs");
