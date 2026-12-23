@@ -1,5 +1,9 @@
 # GPU-resident Opt (#560)
 
+The [GPU build guide](../../gpu/mvmc-gpu-cuda/README.md#build) covers
+the pinned Rust compiler and NVPTX target. The [host runner](../../gpu/mvmc-gpu-cuda/src/opt.rs)
+launches the [Rust device kernels](../../gpu/mvmc-gpu-cuda/device/src/lib.rs) on the tenferro stream.
+
 ## Command-line optimization
 
 ```sh
@@ -627,8 +631,10 @@ initialization, initial.def/input overlays, gauge and translation normalization.
 Configuration initialization and sampling use one ensemble-owned cuRAND
 XORWOW generator. Sampling uses the Julia cached sampler's empty-destination
 proposal and log-space acceptance with the `1e-100` overlap floor (the default
-Julia Opt proposal at L128). Each proposal consumes five device UInt32 words.
-The supplied-tape sampler remains available for independent checks.
+Julia Opt proposal at L128). Each ordinary proposal reserves five device
+UInt32 words. [Projected paths 4–6](gpu-resident-model-support.md#projected-update-paths-46)
+reserve additional words for destination retries. The supplied-tape
+sampler remains available for independent checks.
 
 ## Ownership and transfers
 
@@ -648,13 +654,16 @@ subtraction. Fusing these into an FMA would create a spurious variance for a
 single sample, activating rows that should be identically zero. The pruning
 diagonal and solver matrix share this operation, with a one-walker regression.
 
-The whole warmup/optimization series executes in one raw CUDA scope and ends
-with one stream synchronization. It issues zero explicit host/device copies.
-Setup uploads the immutable model once; initialization reads one pending-count
-scalar per attempt. Finalization reads a sticky device status and, on success,
-the energy history and parameter vector. Failed SR or inverse refresh cannot
-publish a successful host result. RawExec counters measure explicit copies and
-barriers, excluding provider/library internals and kernel argument traffic.
+On one GPU, `State::run` uses one raw scope for SR-CG and the cuBLAS
+direct path. For tenferro contractions, `run_with_tensor_products` submits
+the observation and update kernels in separate nonblocking scopes around
+each step's products. Both paths keep warmup and optimization on the device,
+with one final stream wait and no explicit host/device copies in the loop.
+Setup uploads the model once. Initialization reads one pending count per
+attempt. After checking the [device status](#resident-failure-codes),
+`State::result` reads the energy history and parameters, plus CG diagnostics
+and restart data when requested. RawExec counters measure explicit copies
+and waits, excluding provider internals and kernel arguments.
 
 Compiled modules and native handles are tied to an exact tenferro runtime
 identity. A thread-local runtime cache retains this identity per selected
@@ -673,19 +682,21 @@ a bad ordinal, a direct tensor product and a cache hit before joining.
 Set `TENFERRO_CUTENSOR_PATH` to the cuTENSOR shared library to require
 that provider during the test.
 
-For matrices of side 128 or larger, sampling retains four accepted rank-two
-updates as vectors before materializing the inverse. Ratios include every
-pending correction, including the separate electron-slot unit vectors.
+For real Opt matrices of side 128 or larger, [delayed sampling](../../gpu/mvmc-gpu-cuda/device/src/interval/delayed.rs)
+can retain four accepted rank-two updates as vectors before materializing
+the inverse. Ratios account for every pending correction, including
+the separate electron-slot unit vectors.
 Each return, partial interval and rebuild boundary flushes the queue. A second
 inverse buffer uses the existing factorization output allocation, whose lifetime
 does not overlap sampling; only small per-walker vector packets are added.
 The resident kernel uses up to four warps per walker. The number of QP groups
 depends on the [total shared memory per block](gpu-resident-model-support.md#interval-launch-limits).
-It keeps the five-word proposal tape and acceptance rule.
+It preserves the proposal tape and acceptance rule.
 
-The same matrix sizes use paired skew elimination after parameter updates or
-sampling rebuilds. Up to four rank-two elimination changes are held in shared
-memory, and the inverse grows two columns at a time. A failed factor, nonfinite
+For the same real matrix sizes, the sampler tries
+[paired skew elimination](../../gpu/mvmc-gpu-cuda/device/src/interval/paired.rs)
+when shared memory permits. It holds up to four rank-two elimination changes
+there and grows the inverse two columns at a time. A failed factor, nonfinite
 inverse, or projected overlap cancellation above 1024 triggers the conventional
 factorizer on the device before publication. The cancellation threshold follows
 Julia's conservative fallback policy; it is not a universal forward-error bound.
@@ -741,10 +752,11 @@ Rust CPU C-order FSZ path. The physics is C's real FSZ path
   `makeInitialSample_fsz` spins: labels below `Ne + 2Sz/2` (`Ne` for
   `2Sz=-1`) are up. For `2Sz ∈ {0,-1}` the draws equal those of the normal
   contract.
-- **Proposals** (`interval_kernels.cu`). Word 0 picks the slot `w0 % 2Ne`
-  and word 4 is the acceptance uniform. Word 3 decides the update type of C
-  `getUpdateType` from one uniform `u3`: exchange if `u3 < p_ex`, local spin
-  flip if `u3 < p_ex + p_lsf`, hop otherwise. `(p_ex, p_lsf)` is `(0, 0)`,
+- **Proposals.** For paths 0–3 without [explicit weights](gpu-resident-model-support.md#explicit-path-2-update-weights),
+  [`Proposer::ordinary`](../../gpu/mvmc-gpu-cuda/device/src/interval/proposal.rs) uses five words.
+  Word 0 picks the slot `w0 % (2Ne)` and word 4 is the acceptance uniform.
+  Word 3 selects exchange if `u3 < p_ex`, local spin flip if
+  `u3 < p_ex + p_lsf`, and a hop otherwise. `(p_ex, p_lsf)` is `(0, 0)`,
   `(0.5, 0)` and `(1, 0)` for paths 0-2, `(0.5, 0.5)` for path 2 with
   `2Sz=-1`, and `(0.25, 0.25)` for path 3 (KondoGC: hop 1/2, then exchange or
   flip 1/2 each). Paths 0-2 keep the Julia exchange threshold.
@@ -754,14 +766,12 @@ Rust CPU C-order FSZ path. The physics is C's real FSZ path
     `vmcmake_fsz.c`. With 0 the electron hops to any empty non-local
     `(site, spin)` (`makeCandidate_hopping_fsz`); with 1 a conduction spin
     flips in place (`makeCandidate_LocalSpinFlip_conduction`).
-  - Exchange: partner slot `w2 % 2Ne`, valid when it has the opposite spin
-    and both sites are singly occupied (`makeCandidate_exchange_fsz`).
-    Local-spin models keep the Julia GPU full-Pfaffian proposal and an
-    in-kernel refactor on accept. Without local spins the ratio and an accepted
-    update use the stored inverse in C's two-electron rank-two form
-    (`CalculateNewPfMTwo2_real` / `UpdateMAllTwo_real`, #739); the
-    full-Pfaffian/refactor path remains for an invalid plane or a singular
-    candidate.
+  - An exchange uses partner slot `w2 % (2Ne)` and requires opposite spins
+    on two singly occupied sites (`makeCandidate_exchange_fsz`).
+    For real Opt without local spins the [hop kernel](../../gpu/mvmc-gpu-cuda/device/src/interval/real.rs)
+    uses C's two-electron ratio and inverse update (`CalculateNewPfMTwo2_real`
+    and `UpdateMAllTwo_real`, #739) when the planes permit it.
+    Complex Opt and local-spin Opt use full Pfaffians and refactor on accept.
   - Local spin flip: the slot's spin turns in place, valid on a local-spin
     site (`makeCandidate_LocalSpinFlip_localspin`). It is a one-slot move,
     scored and updated as a hop (C `CalculateNewPfM2_fsz`,
@@ -770,23 +780,25 @@ Rust CPU C-order FSZ path. The physics is C's real FSZ path
     every proposal symmetric. C redraws until a candidate is valid, which is
     not symmetric for the conduction flip and the exchange; the GPU contract
     does not reproduce that.
-- **Projection.** C `UpdateProjCnt_fsz`: an on-site spin flip and an
-  exchange change no Gutzwiller/Jastrow counter (ratio exactly one), and a
-  spin-changing hop changes them as an ordinary hop does.
+- **Projection.** An on-site spin flip or exchange preserves the
+  Gutzwiller and charge Jastrow counters. It can change the
+  [spin Jastrow factor](../../gpu/mvmc-gpu-cuda/device/src/interval/projection.rs). A spin-changing
+  hop between sites also changes charge as an ordinary hop does.
 - **Operators.** FSZ operators hold `rs` positions, `(dest1, src1, -,
   dest2, src2, -, pairs)`. Spin-flip Transfer (C `GreenFunc1_fsz2`),
   spin-changing InterAll (`GreenFunc2_fsz2`), OneBodyG with `s≠t` and
   general TwoBodyG/TwoBodyGEx use the normal resolve/ratio kernels, with
-  `opt_resolve_rs` searching all `2Ne` slots.
+  [`resolve`](../../gpu/mvmc-gpu-cuda/device/src/opt/moves.rs) looking up both spins in the slot map.
 - **SR and gauge.** Direct SR and C `SyncModifiedParameter` (Slater rescale)
   are unchanged.
 - **Complex FSZ** (sub-milestone (c), C `vmcmake_fsz.c`, `pfupdate_fsz.c`,
   `calham_fsz.c`, `locgrn_fsz.c`): the complex tables of the complex normal
   path (#678) with `rs`-encoded slots. `opt_slater_f_c` builds the complex
-  table, the complex sampler draws the FSZ proposals through the shared
-  `resident_propose` (with immediate C rank-two updates, as for complex
-  normal orbitals), and the complex energy, Green, derivative and cofactor
-  kernels take the same split index and `rs` operators. C `SlaterElmDiff_fsz`
+  table. The complex sampler draws FSZ proposals through the shared
+  `Proposer::ordinary` or [`Proposer::projected`](gpu-resident-model-support.md#general-orbitals-on-paths-4-and-5).
+  It applies immediate rank-two updates as for complex normal orbitals.
+  The complex energy, Green, derivative and cofactor kernels take the
+  same split index and `rs` operators. C `SlaterElmDiff_fsz`
   writes `O` and `i O` into the two component slots, as `SlaterElmDiff_fcmp`
   does, so the complex SR system (`2*NPara` real components) is unchanged.
   Real and complex walkers use the same local mask, including KondoGC
@@ -809,23 +821,28 @@ path (`AllComplexFlag≠0`):
 
 - **Layout.** Parameters, Slater tables, inverses, Pfaffians, QP weights,
   overlaps and Hamiltonian coefficients are interleaved `(re, im)` FP64
-  pairs (`src/resident_complex.cuh`). Projection factors use the real parts,
-  as C `LogProjVal`/`LogProjRatio` (`creal(Proj)`); the sampler reads a real
-  projection copy that the gauge refreshes. Every complex product and sum is
-  separately rounded.
-- **Rebuild.** C `CalculateMAll_fcmp` runs on the device as the batched complex
-  PFAPACK kernel already in `pfaffian_batched.cu`
-  (`pfinv_plane<Cx<double>>`: `zsktf2`, `utu2pfa`, `utu2inv`), followed by the
-  #573 validity commit (`interval_complex.cu`).
-- **Sampling.** `interval_complex_hop` proposes with the five-word tape,
-  scores a hop with C `CalculateNewPfM2`
-  (`pfMNew = -pfM sum_j invM[a][j] sltE[a][j]`), accepts in log space on
-  `2 (LogProjRatio + log|ip_new| - log|ip_old|)` (C `vmcmake.c`,
-  `creal(clog(ip))`, with the `1e-100` floor) and applies C
-  `UpdateMAll_child_fcmp` immediately. There is no delayed queue or paired
-  factor. Exchanges and walkers with an invalid plane use full complex
-  Pfaffians and refactor in the kernel (complex `resident_dense.cuh`
-  counterparts), as the real path does.
+  pairs ([`Complex`](../../gpu/mvmc-gpu-cuda/device/src/pfaffian/scalar.rs)). As in C `LogProjVal` and
+  `LogProjRatio`, projection factors use the real components. The gauge
+  refreshes the sampler's real projection copy.
+- **Rebuild.** [`interval_complex_factor`](../../gpu/mvmc-gpu-cuda/device/src/interval/rebuild.rs)
+  gathers each occupied plane `A`. For ordinary Slater tables it writes
+  `A[i,j] = -S[rs[j],rs[i]]` without conjugation. It calls
+  [`body_c64`](../../gpu/mvmc-gpu-cuda/device/src/pfaffian/batched.rs), which also backs the standalone
+  `pfinv_c64` entry. Even orders from 64 try paired panels first.
+  Smaller planes and failed panel attempts use the upper-triangle
+  PFAPACK sequence. For a valid plane, `interval_complex_commit` stores
+  `Pf(A)` unchanged and negates the inverse, giving `InvM = -A⁻¹`.
+  It records validity per plane and requires a finite nonzero total overlap.
+  BackFlow also requires every factorization to succeed.
+- **Sampling.** [`interval_complex_hop` and its variants](../../gpu/mvmc-gpu-cuda/device/src/interval/complex.rs)
+  use the same proposal selector as real walkers. For a single hop on
+  valid planes without BackFlow, the Rust port of C `CalculateNewPfM2` uses the stored
+  column `InvM[j,a]` to form `-Pf(A) sum_j InvM[j,a] S[rs[a],rs[j]]`.
+  The log acceptance ratio doubles the sum of the projection change,
+  the real RBM log change and the change in `log(|ip| + 1e-100)`.
+  The rank-two update is immediate. Exchanges and walkers with invalid
+  planes use [full Pfaffians](../../gpu/mvmc-gpu-cuda/device/src/pfaffian/dense.rs)
+  and refactor on acceptance.
 - **Observables.** Operator values are C `locgrn.c`'s
   `conj(ProjRatio ip_new / ip)`, i.e. `<psi|O|x>/<psi|x>`; the local energy is
   `sum_t c_t v_t` with complex Transfer/InterAll coefficients (C `calham.c`).
@@ -859,21 +876,24 @@ Julia GPU rejects DH (`ext/cuda_state.jl:41-42`), so this is new functionality
 validated against the Rust CPU C-order path. The sampler keeps the Julia GPU
 tape contract; the physics follows C `projection.c` and `parameter.c`:
 
-- The neighbor tables (DH2 `[n2][Nsite][2]`, then DH4 `[n4][Nsite][4]`) are
-  uploaded once at setup (`src/resident_dh.cuh`). A center contributes only as
-  a holon or doublon, to counter `offset + x + (c/2 + 2*xm)*N` (C `MakeProjCnt`).
-- Real and complex FSZ (#1009, #1029) uses the same tables and counters. To reconstruct the
+- Setup uploads DH2 `[n2][Nsite][2]` followed by DH4 `[n4][Nsite][4]`.
+  [`resident_dh_index`](../../gpu/mvmc-gpu-cuda/device/src/resident/occupation.rs) skips singly occupied
+  centers. For table `x` among `N` tables of the same width it selects
+  `offset + x + (charge/2 + 2*count)*N`. A holon counts neighboring doublons
+  and a doublon counts neighboring holons, as in C `MakeProjCnt`.
+- Real and complex FSZ (#1009, #1029) use the same tables and counters. To reconstruct the
   pre-hop occupation, the sampler restores the source spin and clears the
   destination spin independently. An on-site spin flip preserves charge.
   The tenferro stream retains the tables and runs the existing counter
   kernels. Site-dependent integer bin selection and ordered reductions
   stay in CUDA, with no per-hop transfer or additional solver.
 - `opt_counts` adds the DH counters; projection derivatives are the counters.
-- A hop's DH log-weight change is the block-parallel sum over all
-  (table, center) items of `P[after] - P[before]`, reduced in a fixed order and
-  added to the Gutzwiller/Jastrow delta. An exchange changes no DH counter.
-  `opt_delta` adds the same change for one- and two-move operators, so the
-  Hamiltonian, Green functions and the full-Pfaffian fallback include it.
+- For a hop, [`Projection::dh_change`](../../gpu/mvmc-gpu-cuda/device/src/interval/projection.rs)
+  sums `P[after] - P[before]` over every table and center in a fixed
+  reduction order. An exchange changes no DH counter.
+  [`Projection::delta`](../../gpu/mvmc-gpu-cuda/device/src/opt/moves.rs) includes the same change for
+  one- and two-move operators in the Hamiltonian, Green functions and
+  full-Pfaffian fallback.
 - `opt_gauge` and `opt_gauge_c` apply C `SyncModifiedParameter`: `shiftDH2`/`shiftDH4` per
   d/h generator, the summed shift added to the Gutzwiller factors, then
   `shiftGJ`, with the flags of C `SetFlagShift`.
@@ -901,8 +921,8 @@ real-path omission in C 1.4.0 is historical.
   present section must be completely mapped, as the C readers require.
 - Index tables (physical counters per site, family, hidden coefficient and
   couplings per neuron) and the coefficients are uploaded once at setup
-  (`src/resident_rbm.cuh`). Each walker keeps its hidden fields
-  `theta[w][h]` on the device.
+  for the [resident RBM routines](../../gpu/mvmc-gpu-cuda/device/src/resident/rbm.rs). Each walker
+  keeps its hidden fields `theta[w][h]` on the device.
 - `opt_rbm_theta` evaluates C `MakeRBMCnt` after initialization and after
   every SR update (C rebuilds at each `VMCMakeSample`); an accepted hop or
   exchange applies C `UpdateRBMCnt` (an exchange is two hops). Both use C's
@@ -931,9 +951,10 @@ real-path omission in C 1.4.0 is historical.
 The CUDA backend of tenferro 0.15.1 exposes
 [`tanh_read`](https://github.com/tensor4all/tenferro-rs/blob/v0.15.1/crates/tenferro-gpu/src/cuda/structural.rs#L7759)
 and [`scatter_read`](https://github.com/tensor4all/tenferro-rs/blob/v0.15.1/crates/tenferro-gpu/src/cuda/structural.rs#L6112).
-The locked `t4a-cuda-kernels` 0.5.1 additive scatter uses atomic additions
-for repeated indices (`cuda/src/gather_scatter.cu`). The resident derivative
-kernel evaluates complex tanh with scaled sinh and cosine terms and
+The upstream `t4a-cuda-kernels` 0.5.1 package uses atomic additions for
+repeated indices in its additive scatter (`cuda/src/gather_scatter.cu`).
+The [Rust derivative kernel](../../gpu/mvmc-gpu-cuda/device/src/opt/derivatives.rs)
+evaluates complex tanh with scaled sinh and cosine terms and
 accumulates tied coefficients in C order without another device buffer.
 The Opt and PhysCal `complex_tests` combine the L16 inputs with all nine
 RBM sections, including imaginary coefficients, and check supplied proposals
@@ -947,8 +968,8 @@ cover initialization, C RNG checks and a 4097-neuron charge layer. The
 real initializer divides by the sum of all four neuron counts. Only
 families with hidden biases or couplings need device fields. The
 allocation estimate includes the index table, separate coefficient
-buffer and each walker’s hidden fields. The CUDA field kernel uses a
-size_t linear index and checks the x grid size before allocation.
+buffer and each walker’s hidden fields. The host checks the x grid size
+before allocation. The `opt_rbm_theta` kernel uses a `usize` linear index.
 
 ### OptTrans weights (#674)
 
@@ -996,39 +1017,42 @@ timings.
 
 ### SR-CG (`NSRCG≠0`, #670, #694)
 
-Julia GPU Opt rejects CG SR (`ext/cuda_runners.jl:27-28`), so this is new
-functionality. C `StochasticOptCG_real` and `StochasticOptCG` (`stcopt_cg_impl.c`) defines the
-algorithm, and the Rust CPU `mvmc_core::sr::cg::SampledSrOperator` ports it.
-The kernels are in `src/opt/cg.cu`:
+Julia GPU Opt rejects CG SR (`ext/cuda_runners.jl:27-28`). The Rust CPU
+`mvmc_core::sr::cg::SampledSrOperator` and the [Rust device kernels](../../gpu/mvmc-gpu-cuda/device/src/opt/cg.rs)
+follow C `StochasticOptCG_real` and `StochasticOptCG` (`stcopt_cg_impl.c`).
+The [host driver](../../gpu/mvmc-gpu-cuda/src/opt/cg.rs) enqueues the following stages.
 
 - `cg_moments` forms `<O>`, `<OO>_ii`, `<HO>` and `<H>`. One thread per
-  parameter sums the samples in order, then divides by `Wc`, the total
-  number of samples for that step (unit weights).
+  parameter sums the samples in order. Unit weights give `Wc` equal to the
+  sample count. Reweighted runs use the sum of the sample weights.
 - `cg_prepare` applies C's diagonal cut. The maximum is non-absolute and
   starts at `S_00`; a parameter is cut when `S_ii < max * DSROptRedCut`, and
   `OptFlag` also applies. It then forms `g = -(2 dt)(<HO> - <H><O>)` and sets
   `x = 0`, `d = r = g`, `delta = r.r`. The threshold is
   `DSROptCGTol^2 nSmat^2` and `max_iter` is `NSROptCGMaxIter` or `nSmat`.
-- Each iteration forms `q = S d` with `cg_ty` (`y = O^T d`, one block per
-  derivative row, plus `<O>.d`) and `cg_oy` (`z = y O / Wc - (<O>.d)<O> +
-  DSROptStaDel S_ii d`). It then runs `cg_iterate` (`alpha`, `x`, `r`,
-  `beta`, `delta = beta*delta`, `d`).
+- Each iteration forms `q = S d`. With one derivative column per sample,
+  `cg_ty` computes `y = O^T d` and `<O>.d`. Then `cg_oy` computes
+  `q = O y / Wc - (<O>.d)<O> + DSROptStaDel diag(S) d`.
+  In plain CG, `cg_iterate` updates `alpha`, `x`, `r`, `beta`,
+  `delta = beta*delta` and `d`.
 - Every 20th iteration, `cg_alpha` runs instead, followed by `r = g - S x`
   (`cg_refresh`), as in C.
-- The active set is a mask instead of C's compacted index arrays. Masked
-  entries add exact zeros, and elementwise updates use `_rn` intrinsics
-  without FMA.
+- A mask selects the same active entries as C's compacted index arrays.
+  Inactive entries contribute zero. The Rust kernels round products
+  separately before adding them in the elementwise updates.
 
-**Residency.** The stop test runs on the device: the kernel that ends an
-iteration sets a stop flag when `iter >= max_iter` or `delta < threshold`.
+**Residency.** The device sets a stop flag on breakdown, when
+`iter >= max_iter` or when `abs(delta) < threshold`.
 The host enqueues an upper bound, `NSROptCGMaxIter` or `np >= nSmat`
 iterations. Once the flag is set, the remaining kernels return at once, so
 there is no per-iteration host read.
 
-- A 20-step run keeps 0 explicit transfers and 1 synchronization.
+- The 20-step loop has no explicit transfers and one synchronization.
+  These counts exclude setup and the final result reads.
 - CG never forms the `np x np` Gram matrix or the Cholesky workspace.
 - Scratch includes `7 np + rows` doubles, an active mask, solver state and diagnostics.
-  For real inputs `np = NPara` and `rows = Wc`. Complex inputs double both dimensions.
+  For ordinary real inputs `np = NPara` and `rows` is the sample count.
+  Complex inputs double both dimensions.
 - The no-op tail costs about 3 launches per iteration. At L128
   (`nSmat = 772`, about 470 iterations) a solve takes 12 ms.
 
@@ -1039,12 +1063,16 @@ active set from an active solve that converges in zero iterations. Both
 have C CG info 0. If any step was empty, the runner emits the C 1.5.0
 warning once after the final result read. The device carries the marker in
 the existing per-step status, with no additional transfers or synchronization.
-A nonfinite
-increment is C's `info=1`, after which C stops (`vmcmain.c:503-506`). The
-device latches `RESIDENT_CG` (status 7) and publishes nothing.
+`cg_finish` records the first solver's status and the optional fallback
+status separately. On a failed final solve with `NSRCGAbortOnFail` enabled,
+it sets `RESIDENT_CG_FAILED` (8). Otherwise a nonfinite active increment
+sets `RESIDENT_CG` (7), corresponding to C's `info=1`. Both errors prevent
+the parameter update.
 
 ### Direct SR Cholesky on tenferro 0.13.0 (#860)
 
+The comparison below records the 0.13.0 investigation. The
+[current GPU workspace](../../gpu/mvmc-gpu-cuda/Cargo.toml) pins tenferro 0.15.1.
 Resident direct SR keeps the upper-triangle `Dpotrf/Dpotrs` sequence in
 `tenferro-ext`. Its two device status words are consumed by `opt_update`
 on the same stream before parameters can be published. The production
@@ -1328,29 +1356,30 @@ An individual QP plane can be exactly singular while the weighted overlap
 `sum_q w_q Pf_q` is finite and nonzero. The resident path follows the per-plane
 recovery of the accepted Julia GPU reference (Julia-mVMC `7314015`):
 
-- **Validity.** A device mask `valid[w][q]` marks a plane valid when its
-  factorization has no zero pivot and a finite nonzero Pfaffian
-  (`cuda_batched_inverse.jl:68`). The rebuild tests are exact and have no conditioning
-  threshold. An invalid plane publishes `Pf = 0`, and no all-valid path reads its
-  inverse storage. A rebuild publishes a walker whenever its total overlap is
-  finite and nonzero. Initialization still resamples walkers with any invalid
-  plane (`cuda_initial_sampling.jl:118-153`). Initial real single-plane Opt also
-  checks inverse conditioning (#1304).
+- **Validity.** At a [scheduled rebuild](../../gpu/mvmc-gpu-cuda/device/src/interval/rebuild.rs),
+  `valid[w][q]` requires a zero factorization status and a finite nonzero
+  Pfaffian (`cuda_batched_inverse.jl:68`). A singular plane contributes zero.
+  An invalid plane disables inverse updates for that walker. Ordinary
+  sampling can continue if the total overlap is finite and nonzero.
+  BackFlow and repair perform additional per-plane checks. Initialization
+  resamples walkers with invalid planes (`cuda_initial_sampling.jl:118-153`).
+  Initial real single-plane Opt also checks inverse conditioning (#1304).
 - **Hops.** All-valid walkers use the inverse ratio and rank-two updates.
   - An accept whose candidate Pfaffian in some plane is zero or nonfinite
     refactors the walker inside the hop kernel instead of updating
     (`cuda_sampling_update.jl:343-371`).
   - A walker with an invalid plane computes every candidate Pfaffian directly
     and refactors on every accept (`:291-331`).
-  - The refactor uses one block, per-walker scratch in the factorization
-    buffers, a skew Parlett-Reid Pfaffian with partial pivoting, and a
-    Gauss-Jordan inverse published as a mirrored skew pair. Queued delayed
-    updates are discarded, not flushed. The accepted window restarts, so the
-    host's bounded round schedule still holds; a completion check enforces it.
-  - An exchange without local spins uses C's two-electron rank-two ratio and
-    inverse update instead of a full Pfaffian and a refactor (#739). Pending
-    delayed hop updates are flushed first, so the ratio starts from the stored
-    inverse. Local-spin exchanges keep the Julia full-Pfaffian path.
+  - The [in-kernel refactor](../../gpu/mvmc-gpu-cuda/device/src/pfaffian/dense.rs) uses one block and
+    per-walker scratch. It computes the Pfaffian and inverts the gathered
+    plane by pivoted Gauss–Jordan elimination or a paired solve for selected
+    extreme inputs. It checks the inverse for finite entries before
+    publishing the negated, skew-symmetrized result. A refactor discards
+    queued delayed updates and restarts the acceptance window.
+  - Real walkers without local spins can use C's two-electron ratio and
+    inverse update for an exchange (#739). They first flush pending delayed
+    hop updates. Real drift repair also uses incremental exchanges with local
+    spins. Complex exchanges and ordinary local-spin exchanges use full Pfaffians.
 - **Energy/Green.** `opt_energy_fallback` evaluates every operator of such a
   walker with full Pfaffians of the moved configuration
   (`cuda_observables.jl:109-122,283-295`). Opt and PhysCal share it.
@@ -1372,15 +1401,34 @@ recovery of the accepted Julia GPU reference (Julia-mVMC `7314015`):
 walker keeps contributing through cofactors and full Pfaffians. This is
 deliberate under the GPU reference policy and does not change the CPU path.
 
-Failures latch one sticky device status word; the first failing stage is kept
-(`src/resident_status.cuh`, `ResidentFailure`): 1 rebuild, 2 energy/observable,
-3 SR solve, 4 parameter update, 5 schedule, 6 derivatives. Initialization
-reports its retry limit separately. On failure, the result boundary downloads
-only the status word.
+### Resident failure codes
 
-Nonfinite proposal overlaps are rejected before updating the configuration,
-inverse, Pfaffian or cached overlap (#564); finite overlaps retain log-space
-acceptance for extreme ratios and zero uniform draws.
+Opt and PhysCal share [one status word](../../gpu/mvmc-gpu-cuda/device/src/status.rs). Zero means
+success. The first failure sets the word and later kernels preserve it.
+The [host decoder](../../gpu/mvmc-gpu-cuda/src/interval/resident.rs) maps the codes to
+`ResidentFailure`. The Opt result reader downloads this word first and
+returns on failure without downloading the result vectors.
+
+| Code | `ResidentFailure` | Cause |
+|---|---|---|
+| 1 | `Rebuild` | Failed walker rebuild or unusable total overlap |
+| 2 | `Energy` | Invalid energy or observable |
+| 3 | `Sr` | Direct SR factorization or solve failed |
+| 4 | `Parameters` | Nonfinite parameter update |
+| 5 | `Schedule` | Walkers still have proposals after the scheduled rounds |
+| 6 | `Derivatives` | Nonfinite log derivative |
+| 7 | `Cg` | Nonfinite active SR-CG increment |
+| 8 | `CgFailed` | The final CG solve broke down or failed to converge with `NSRCGAbortOnFail` enabled |
+| 9 | `BackflowImaginary` | A [real BackFlow FSZ Lanczos component](../../gpu/mvmc-gpu-cuda/device/src/opt/physcal/lanczos.rs) exceeded the imaginary-part tolerance |
+
+`Initialization` reports an exhausted retry limit separately, without
+a device code. The decoder preserves any unrecognized word as `Unknown(code)`.
+
+### Validation and timing
+
+The sampler rejects nonfinite proposal overlaps before committing the
+configuration, inverse, Pfaffian or cached overlap (#564). Finite overlaps
+retain log-space acceptance for extreme ratios and zero uniform draws.
 
 Independent Julia fixtures cover L128 initialization, energy, derivatives and
 one SR update, plus nonzero correlations and all 324 two-pair overlays on three

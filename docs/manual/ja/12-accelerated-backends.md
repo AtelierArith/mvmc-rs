@@ -16,7 +16,7 @@
 
 | 構成要素 | 場所 | 内容 | 通常の `mvmc` 実行で使われるか |
 |-----------|-------|--------------|---------------------------------|
-| tenferro による SR | `crates/mvmc-core/src/sr/tenferro.rs` の `TenferroSr`(#421) | SR ステージを CPU(`cpu-faer`)上の tenferro `dot_general`/`cholesky`/`triangular_solve` で実行 | はい: 本番の唯一の SR(#775) |
+| tenferro による SR | [`TenferroSr`](../../../crates/mvmc-core/src/sr/tenferro.rs) (#421) | `tenferro_cpu::CpuEngine::serial()` で作成した [CPU エンジン](../../../crates/mvmc-core/src/tenferro_engine.rs)で `dot_general`、`cholesky`、三角求解を逐次実行 | はい (#775) |
 | 測定ステージ B | `tenferro_measurement.rs` の `TenferroMeasurement` と `slater_derivative.rs` | 実数・非 FSZ の transfer エネルギーと、条件を満たす実数・複素・FSZ・RBM の Slater 縮約 | はい。入力に応じてカーネルを選択 |
 | バッチ Pfaffian と逆行列 | `crates/mvmc-gpu`(#423) | `[n,n,NQP,B]` 平面の Pfaffian/逆行列の `CpuPfapack`(CUDA カーネルの基準)と `TenferroNative`(#779) | いいえ: ライブラリ |
 | 測定のバッチ Pfaffian | `crates/mvmc-core/src/batched_pfaffian.rs`(#613、#753) | サンプルのチャンクの全平面に対する PfaPack 計算列 | はい: 実数・非 FSZ の測定(#785) |
@@ -159,7 +159,8 @@ CG はステップごとには**比較しません**。サンプリングされ�
 
 ## 12.7 既知の制限
 
-- **CPU の線形代数。** 通常軌道の BackFlow は tenferro の LU 分解と三角求解を使います。グランドカノニカル法では逆行列が不安定な場合に余因子計算へ切り替えます。UHF と安定化 Lanczos は tenferro のエルミート固有値ソルバーを使います。通常の第 2 段は一般化固有値問題と失敗時の情報が必要なため LAPACK を使います。Pfaffian の歪対称分解には PfaPack を使います。
+- **CPU の線形代数。** 通常軌道の BackFlow は tenferro の LU 分解と三角求解を使います。グランドカノニカル法では逆行列が不安定な場合に余因子計算へ切り替えます。UHF と安定化 Lanczos は tenferro のエルミート固有値ソルバーを使います。Pfaffian 計算で使う歪対称分解は [12.4 節](#124-バックエンドの選択)で説明します。
+- **[通常の Lanczos の第 2 段](../../../crates/mvmc-core/src/lanczos/second.rs)** では、実数・複素数ともに colmat の `self_adjoint_generalized_eigen` で 3 次の一般化固有値問題を解きます。重なり行列が正定値でない場合は、`llt` で失敗したピボットの位置を調べます。1 から数えたピボット番号を `k` とすると、C と同じエラーコード `INFO = 3 + k` を返します。この処理に外部の LAPACK ライブラリは不要です。
 - **常駐 GPU ランナー** は実数・複素数の通常軌道と一般軌道に対応し、併用できる設定には制約があります。[Opt の制約](../../design/gpu-resident-opt.md)、[PhysCal の制約](../../design/gpu-resident-physcal.md)、[グランドカノニカル版の安定化 PhysCal](../../design/gpu-gc-stabilized.md) を確認してください。安定化 Power-Lanczos は SplitMix64 を使います。
 - **RTX 3060 の FP64。** 記録された GPU の測定値は、FP64 が FP32 の 1/64 のカードによるものです。データセンター向け GPU では比率が変わると見込まれます。
 - **CI に GPU なし。** CUDA ゲートはセルフホストランナー上のオプションです。設計文書の GPU の数値はローカル実行によるものです。

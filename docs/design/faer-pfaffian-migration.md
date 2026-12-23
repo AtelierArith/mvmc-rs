@@ -28,21 +28,30 @@ again and would provide neither the Pfaffian sign nor C pivot information.
 The public colmat API keeps the paired factors private, so it cannot replace
 C-order partial factors, pivot arrays or the scaled product used in Lanczos.
 
-Real/complex workspaces retain scratch and select `Par::Seq` inside existing QP
-workers. Input has explicit row/column layout; its strict lower triangle is
-authoritative, the input remains untouched, and output is a true column-major
-inverse. Provider errors distinguish odd dimensions, zero pivots and numerical
-failure. A finite Pfaffian with an overflowing inverse now produces
-`NonFiniteInverse`.
+The real and complex [inverse workspaces](../../crates/pfapack/src/faer_pfaffian.rs)
+reuse scratch and select `Par::Seq` inside each QP worker. Their `compute`
+method reads the strict lower triangle of a compact column-major matrix
+and leaves the input untouched. It returns the signed `Pf(A)` and writes
+the true inverse `A^-1` in column-major order. On error the output is
+unspecified. Colmat distinguishes odd dimensions, zero pivots, numerical
+failure and an unrepresentable inverse with a finite Pfaffian
+(`NonFiniteInverse`).
 
-`mvmc-core` and `mvmc-cli` enable `faer-pfaffian` by default. Full sampler and
-per-sample measurement rebuilds use colmat for real n>=128 and complex
-n>=64, including FSZ. Smaller matrices retain the faster C-order kernels.
-Presenting C's original upper storage as a row-major view represents -A to
-colmat. Its true inverse directly gives the sampler's stored -A^-1, and
-`(-1)^(n/2)` corrects the Pfaffian. Ignored lower/diagonal entries need not be
-skew. All provider failures restore the original matrix and take the C-order
-path, preserving its INFO and partial-storage contracts.
+`mvmc-core` and `mvmc-cli` enable `faer-pfaffian` by default. For full
+rebuilds [the CPU dispatch](../../crates/mvmc-core/src/pfaffian.rs) tries
+colmat at `n >= 128` for real planes and `n >= 64` for complex planes,
+including FSZ. Smaller planes and builds without the feature use the
+C-order kernels.
+
+Let `A` be the skew completion of the strict upper triangle of mVMC's
+assembled plane `M`. For `i > j`, both adapters supply colmat with
+`lower[i + n*j] = -M[j + n*i]` (#1321). The transpose is plain even for
+complex entries. The diagonal and lower half of `M` need not agree with
+the completion. This gives colmat the same `A` for either parity of `n/2`.
+The Pfaffian keeps its sign. Only the sampler's stored inverse changes
+sign, giving `invM = -A^-1`. For a single pair with `A[0,1] = z != 0`, the
+Pfaffian is `z`, the true inverse has entry `-1/z` at `(0,1)`, and
+`invM[0,1] = 1/z`.
 
 After a finite solve, a row with just one nonzero entry fixes a row and
 column of the inverse [by the identity product](../NUMERICAL_COMPARISONS.md#inverse-entries-forced-to-zero-1454).
@@ -60,11 +69,31 @@ Genuinely singular inputs retain their errors. See `docs/NUMERICAL_COMPARISONS.m
 
 ## Call-path audit
 
-- `pfaffian.rs` routes all four normal/FSZ real/complex full rebuild entries
-  through the selected workspace before their existing fallback.
-- The real non-FSZ measurement batch shares the sampler's real rebuild at
-  every size (#1048). The public batch returns the true inverse and zero-fills
-  failed planes. Stage A negates successful planes when storing `invM`.
+- **Ordinary sampling.** `gather_slater_lower` reads
+  `Slater[site(i),site(j)]` directly for `i > j`. On success the sampler
+  negates the inverse in place. If the gather is inconclusive or the
+  provider fails, `solve_slater_plane` assembles the full plane from the
+  original Slater table before the C-order solve. This replaces any partial
+  provider output and preserves the C failure diagnostics. A serial solve
+  writes planes as it goes. A staged parallel solve publishes its QP range
+  only after all planes succeed.
+- **FSZ.** `calc_m_all_fsz` assembles spin-selected planes. At each
+  cutover, `rebuild_upper::<true>` prepares the lower triangle and computes
+  the inverse in separate scratch. It copies the negated inverse into the
+  plane only on acceptance, leaving the entire input available for C-order
+  recovery on failure. The complex stage and any requested real shadow
+  must both succeed before either result is published.
+- **Real non-FSZ measurement (#1048).** The public batch function
+  [`pfaffian_inverse_in_place`](../../crates/mvmc-core/src/batched_pfaffian.rs)
+  calls `rebuild_real::<false>`, which uses `rebuild_upper::<false>` at
+  the real cutover. It returns the true inverse on success. After recovery
+  attempts, it zero-fills each failed inverse plane. A zero pivot reports
+  the one-based C `INFO` row and a zero Pfaffian. `NonFinite` retains the
+  computed Pfaffian, which can be finite if only the inverse overflowed.
+  [Stage A](../../crates/mvmc-core/src/measurement_batch.rs) requires all
+  QPs of a sample to succeed before it negates the inverses into padded
+  `invM` slots. A failed plane invalidates only its own sample. Complex
+  and FSZ measurements use the per-sample rebuilds above.
 - BackFlow and grand-canonical code use C-order partial reductions for
   Pfaffians. The stabilized Lanczos code reads individual pivots for scaling.
 - `observables/lanczos_nodal.rs` uses two standalone Pfaffian routines.
@@ -101,10 +130,13 @@ device allocation, launch, host transfer or stream synchronization is
 needed. Complex panel storage is 44n dynamic shared bytes, within 48 KiB
 at n<=1024.
 
-## Evidence and remaining gates
+## Historical evidence
 
-The complete report, raw results, source manifests and reproduction commands
-are in `benchmark/pfaffian_faer/README.md` and `e2e/README.md` below that directory.
+The [benchmark report](../../benchmark/pfaffian_faer/README.md) separates
+the original fork results from the published colmat probes (#1048) and the
+direct Slater gather (#1321). The figures and test counts below refer to
+the original #731 migration and its [end-to-end runs](../../benchmark/pfaffian_faer/e2e/README.md).
+Use the recorded revisions and feature flags to reproduce them.
 
 - Final provider tests cover f32/f64/c32/c64, strided layouts, triangle poison,
   plain-transpose complex signs, empty/odd/singular/nonfinite/extreme scales,
@@ -127,7 +159,7 @@ are in `benchmark/pfaffian_faer/README.md` and `e2e/README.md` below that direct
   1.2153x/1.2711x. All recorded RNG state/counts, configurations and acceptance
   counters match across implementations; same-implementation repetitions pass.
   Five final full-rebuild probes confirm real n>=128 and complex n>=64 gains.
-- Exact-head Linux/macOS CI must pass before PR #732 is merged.
+- PR #732 required Linux and macOS CI on the commit proposed for merging.
 
 Computed floating-point values use explicit numerical bounds, never bitwise
 comparison. RNG initialization/state/draw order remain independently exact for

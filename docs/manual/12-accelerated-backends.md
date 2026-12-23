@@ -16,7 +16,7 @@ The legacy C-order/SFMT GPU route (`MVMC_RS_SR_BACKEND`/`MVMC_RS_MEASURE_PF_BACK
 
 | Component | Where | What it does | Used by a normal `mvmc` run? |
 |-----------|-------|--------------|------------------------------|
-| SR through tenferro | `TenferroSr` in `crates/mvmc-core/src/sr/tenferro.rs` (#421) | the SR stages as tenferro `dot_general`/`cholesky`/`triangular_solve` on the CPU (`cpu-faer`) | yes: the only production SR (#775) |
+| SR through tenferro | [`TenferroSr`](../../crates/mvmc-core/src/sr/tenferro.rs) (#421) | Runs `dot_general`, `cholesky` and triangular solves on a [serial CPU engine](../../crates/mvmc-core/src/tenferro_engine.rs) created with `tenferro_cpu::CpuEngine::serial()` | Yes (#775) |
 | Measurement stage B | `TenferroMeasurement` in `tenferro_measurement.rs` and `slater_derivative.rs` | Real non-FSZ transfer energies and eligible real, complex, FSZ and RBM Slater contractions | yes, with input-dependent kernels |
 | Batched Pfaffian and inverse | `crates/mvmc-gpu` (#423) | `CpuPfapack` (oracle of the CUDA kernel) and `TenferroNative` batched Pfaffian/inverse of `[n,n,NQP,B]` planes (#779) | no: library |
 | Batched measurement Pfaffian | `crates/mvmc-core/src/batched_pfaffian.rs` (#613, #753) | the PfaPack sequence over the planes of a sample chunk | yes: real, non-FSZ measurement (#785) |
@@ -157,7 +157,8 @@ CG is **not** compared step by step: the sampled `S` is ill-conditioned (#358), 
 
 ## 12.7 Known limits
 
-- **CPU linear algebra.** Normal BackFlow uses tenferro LU and triangular solves. Grand-canonical inversion retains a cofactor fallback. UHF and stabilized Lanczos use Hermitian eigensolvers from tenferro. The ordinary second step requires generalized LAPACK eigenproblems and their failure codes. The Pfaffian stage uses PfaPack for skew factorization.
+- **CPU linear algebra.** Normal BackFlow uses tenferro LU and triangular solves. Grand-canonical inversion retains a cofactor fallback. UHF and stabilized Lanczos use Hermitian eigensolvers from tenferro. The Pfaffian stage uses the skew factorizations described in [12.4](#124-selecting-a-backend).
+- **[Ordinary second Lanczos step](../../crates/mvmc-core/src/lanczos/second.rs).** For real and complex input, colmat solves the three-dimensional generalized eigenproblem with `self_adjoint_generalized_eigen`. If the overlap matrix is not positive definite, `llt` identifies the failing pivot. Rust reports the C failure code `INFO = 3 + k` for the one-based pivot index `k`. This step needs no external LAPACK library.
 - **Resident GPU runners** support subsets of real and complex normal and general orbitals. Check [Opt restrictions](../design/gpu-resident-opt.md), [PhysCal restrictions](../design/gpu-resident-physcal.md) and [grand-canonical stabilized PhysCal](../design/gpu-gc-stabilized.md) before combining controls. Stabilized Power-Lanczos uses SplitMix64.
 - **RTX 3060 FP64.** The recorded GPU measurements come from a card that runs FP64 at 1/64 of FP32; a data-center GPU is expected to shift the ratios.
 - **No GPU in CI.** The CUDA gate is optional on a self-hosted runner; the GPU numbers in the design documents come from local runs.

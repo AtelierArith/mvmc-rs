@@ -20,7 +20,12 @@ cargo test --manifest-path gpu/tenferro-ext/Cargo.toml --locked --doc
 
 In `gpu/mvmc-gpu-cuda`, the default package is still `mvmc-gpu-cuda`.
 Use `-p tenferro-ext` for only this package or `--workspace` for both.
-The [CUDA gate](../../scripts/run_cuda_gate.sh) exercises the device tests.
+The [CUDA gate](../../scripts/run_cuda_gate.sh) runs the runner's tests,
+including `resident_interval`, on one GPU. It does not select this
+package's ignored `ptx_runtime` integration test. To check the extension
+on hardware, install the [Rust device compiler](../mvmc-gpu-cuda/README.md#build)
+and run the [PTX lifetime and cache check](#rust-ptx-lifetime-and-cache-checks-1463)
+separately.
 
 ## Provenance
 
