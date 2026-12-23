@@ -627,15 +627,19 @@ impl IntervalSampler {
         w: usize,
     ) -> Result<Vec<f64>, String> {
         let offset = self.slots.offsets(w)?;
-        let mut out = vec![0f64; self.slots.pf];
         with_raw_exec(backend, "mvmc.interval.pf", |exec| {
+            // The complete tensor has walkers * slots.pf lanes, including
+            // both components of each complex Pfaffian.
+            if self.geom.walkers == 1 {
+                return exec.download_f64(&self.pf, self.slots.pf);
+            }
+            let mut out = vec![0f64; self.slots.pf];
             let ptr = exec.ptr(&self.pf)?;
-            // SAFETY: `pf` holds one real or interleaved complex column per walker.
+            // SAFETY: the checked offset selects one full walker column.
             unsafe { exec.download(&mut out, ptr + offset.pf)? };
-            Ok(())
+            Ok(out)
         })
-        .map_err(|e| e.to_string())?;
-        Ok(out)
+        .map_err(|e| e.to_string())
     }
 
     /// Upload walker `w`'s resident sampling state into its own slot: configuration, the

@@ -127,15 +127,18 @@ stack storage in a separate scope.
 
 Repair copies the selected walker list into an existing buffer. It uses
 the typed read for a full batch and reads only the status prefix for a
-smaller batch. With one walker, the electron and snapshot requests cover
-whole tensors. A single column of a larger ensemble, in-place updates and
-the stack status word retain their pointer copies. The u32 tape, padded
+smaller batch. With one walker, the electron, Pfaffian (#1496) and snapshot
+requests cover whole tensors. A single column of a larger ensemble, in-place
+updates and the stack status word retain their pointer copies. The u32 tape, padded
 bytes and empty sentinels remain outside i32 export even when word-aligned.
 
 Run the following checks from `gpu/mvmc-gpu-cuda` on each device. The
 paired transfer test compares 1, 64 and 8192 signed elements, alternating
 the order of 16 raw and 16 typed round trips for 12 warm pairs. Each trip
-requires one upload, one download and two waits. The tests also check
+requires one upload, one download and two waits. The Pfaffian test compares
+the second column of a two-walker group with the same eight projections
+in a single-walker tensor. Each call downloads 64 bytes for real values or
+128 bytes for interleaved complex values and waits twice. The tests also check
 pinned staging reuse, preparation time, input validation, a fixed Julia GPU
 tape and identical host-driven and resident acceptance counts.
 
@@ -145,6 +148,7 @@ do
     CUDA_VISIBLE_DEVICES=$gpu cargo nextest run --locked --all-features \
       --run-ignored only --test-threads 1 --retries 0 --success-output immediate \
       -E 'test(full_i32_interval_transfer_traffic_and_latency) |
+          test(interval_pf_download_traffic_and_latency) |
           test(interval_preparation_traffic_and_latency) |
           test(interval_shared_tape_matches_julia_gpu) |
           test(resident_schedule_matches_host_control_for_mixed_walkers_and_full_filling) |
