@@ -97,7 +97,7 @@ unsafe fn factor<T: ResidentScalar, const FACTOR: bool, const PRODUCT: bool>(
                 *tau.at(r) = panel_entry(a, n, r, k, start, k);
             }
             sync();
-            let pivot = resident_block_argmax(tau, k + 1, n);
+            let pivot = dense::block_argmax::<T, PRODUCT>(tau, k + 1, n);
             if pivot < 0 {
                 if FACTOR && tid() == 0 {
                     *factor_status = if pivot == -1 { 1 } else { -1 };
@@ -220,6 +220,7 @@ pub(super) enum Order {
     Unchanged,
     FromStart,
     FromEnd,
+    ScaledRows,
 }
 
 /// A quotient below 2^-1022 requires a divisor above 2^511 or a
@@ -335,7 +336,7 @@ pub(super) unsafe fn direct_order<T: PfScalar>(a: *const T, n: i32) -> Order {
         if !peak.axial() || peak.max_component() <= 1.0 {
             continue;
         }
-        let bound = peak.max_component() * f64::MIN_POSITIVE;
+        let bound = peak.max_component() * ldexp(1., 2 - T::Real::MAX_EXPONENT);
         for j in 0..n {
             if j != i && product::edge(a, n, i, j).nonzero_below(bound) {
                 front |= j < min(i, column);

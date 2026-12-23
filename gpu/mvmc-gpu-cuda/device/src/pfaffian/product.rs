@@ -28,8 +28,107 @@ pub(crate) trait PivotProduct:
     }
 }
 
-impl PivotProduct for f32 {}
-impl PivotProduct for Complex<f32> {}
+// A reversible shift may still shrink an intermediate product
+// of binary32 pivots. Reuse the binary64 exponent accumulator when
+// the prefix leaves the normal range.
+impl PivotProduct for f32 {
+    #[inline(always)]
+    fn pf_product(self, pivot: Self, scale: &mut PfScale, last: bool) -> Self {
+        let z = self * pivot;
+        if (scale.re == 0 && (last || z.is_normal())) || !self.is_finite() || !pivot.is_finite() {
+            return z;
+        }
+        let p = recover_real(self.into(), pivot.into(), scale.re, last);
+        scale.re = p.exponent;
+        p.value as f32
+    }
+    #[inline(always)]
+    fn inverse_step(self, rhs: Self, x: Self, y: Self, d: Self) -> Self {
+        if self.abs() < f32::MIN_POSITIVE && d != 0. && d.abs() < 1. && small_product(x, y) {
+            // The binary64 range contains every product of two finite
+            // binary32 operands and the result of the following division.
+            ((f64::from(rhs) + f64::from(x) * f64::from(y)) / f64::from(d)) as f32
+        } else {
+            self / d
+        }
+    }
+}
+
+#[inline(always)]
+fn small_product(x: f32, y: f32) -> bool {
+    x != 0. && y != 0. && (x * y).abs() < f32::MIN_POSITIVE
+}
+
+impl PivotProduct for Complex<f32> {
+    #[inline(always)]
+    fn pf_product(self, y: Self, scale: &mut PfScale, last: bool) -> Self {
+        let z = self * y;
+        if (scale.re == 0
+            && scale.im == 0
+            && z.finite()
+            && (z.re.is_normal() || (self.re == 0. && y.im == 0.) || (self.im == 0. && y.re == 0.))
+            && (z.im.is_normal() || (self.im == 0. && y.im == 0.) || (self.re == 0. && y.re == 0.)))
+            || !self.finite()
+            || !y.finite()
+        {
+            return z;
+        }
+        let a = component(
+            self.re.into(),
+            y.re.into(),
+            -f64::from(self.im),
+            y.im.into(),
+            *scale,
+            last,
+        );
+        let b = component(
+            self.re.into(),
+            y.im.into(),
+            self.im.into(),
+            y.re.into(),
+            *scale,
+            last,
+        );
+        scale.re = a.exponent;
+        scale.im = b.exponent;
+        Self {
+            re: a.value as f32,
+            im: b.value as f32,
+        }
+    }
+
+    #[inline(always)]
+    fn inverse_step(self, rhs: Self, x: Self, y: Self, d: Self) -> Self {
+        let re = self.re.abs() < f32::MIN_POSITIVE
+            && (small_product(x.re, y.re) || small_product(x.im, y.im));
+        let im = self.im.abs() < f32::MIN_POSITIVE
+            && (small_product(x.re, y.im) || small_product(x.im, y.re));
+        let ordinary = self / d;
+        if (re || im) && d.max_component() < 1. && !d.is_zero() && self.finite() {
+            let wide = |v: Self| rc(v.re.into(), v.im.into());
+            let q = wide(rhs) + wide(x) * wide(y);
+            let num = rc(
+                if re { q.re } else { self.re.into() },
+                if im { q.im } else { self.im.into() },
+            );
+            let z = num / wide(d);
+            Self {
+                re: if (re && d.re != 0.) || (im && d.im != 0.) {
+                    z.re as f32
+                } else {
+                    ordinary.re
+                },
+                im: if (re && d.im != 0.) || (im && d.re != 0.) {
+                    z.im as f32
+                } else {
+                    ordinary.im
+                },
+            }
+        } else {
+            ordinary
+        }
+    }
+}
 
 /// Decompose a finite component into a signed fraction and a power of two.
 /// Normalize a subnormal once, avoiding a recursive frexp call on device.

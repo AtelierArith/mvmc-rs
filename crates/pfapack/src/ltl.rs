@@ -30,12 +30,36 @@ use crate::PivotIndex1Based;
 
 // All modes except Turbo use the upstream DSKR2/ZSKR2 order. Scaled and
 // Fsz both use ordinary column scaling, with different complex reciprocals.
+/// Arithmetic for the complex upper factorization.
 #[derive(Clone, Copy)]
-enum FactorizationMode {
+pub enum FactorizationMode {
+    /// PfaPack pivot quotient and ZSKR2 column order.
     C,
+    /// Scaled reciprocal and ZSKR2 updates.
     Scaled,
+    /// FSZ platform quotient and ordinary ZSCAL.
     Fsz(fn(Complex64, Complex64) -> Complex64),
+    /// StructArray production arithmetic.
     Turbo,
+}
+
+/// Factor without a second equilibration when the caller already
+/// prepared a [full inverse retry](crate::range::RankUpdate).
+/// Use [dsktf2] for a standalone split solve.
+pub fn dsktf2_unscaled(
+    a: &mut SqMat<'_, f64>,
+    pivots: &mut [PivotIndex1Based],
+) -> Result<(), usize> {
+    sktf2_unscaled::<_, false>(a, pivots, FactorizationMode::C)
+}
+
+/// Complex counterpart of [dsktf2_unscaled].
+pub fn zsktf2_unscaled(
+    a: &mut SqMat<'_, Complex64>,
+    pivots: &mut [PivotIndex1Based],
+    mode: FactorizationMode,
+) -> Result<(), usize> {
+    sktf2_unscaled::<_, false>(a, pivots, mode)
 }
 
 /// LTL decomposition for real skew-symmetric matrices (`dsktf2`).
@@ -133,6 +157,62 @@ fn sktf2_generic<T: UpperRank2Kernel, const PARTIAL: bool>(
     let n = a.n();
     assert_eq!(pivots.len(), n, "pivots length must equal matrix side");
 
+    if !PARTIAL {
+        if let Some((scale, scaled)) =
+            crate::range::SkewScale::balance_upper::<_, false>(n, |i, j| a.get(i, j))
+        {
+            return sktf2_balanced(a, pivots, mode, scale, scaled);
+        }
+    }
+    sktf2_unscaled::<T, PARTIAL>(a, pivots, mode)
+}
+
+// Keep the first diagnostic, including a zero separator between
+// invertible blocks. Only replace the upper factors when their
+// unscaled counterparts are representable and still solve that input.
+#[cold]
+fn sktf2_balanced<T: UpperRank2Kernel>(
+    a: &mut SqMat<'_, T>,
+    pivots: &mut [PivotIndex1Based],
+    mode: FactorizationMode,
+    scale: crate::range::SkewScale,
+    mut scaled: Vec<T>,
+) -> Result<(), usize> {
+    let n = a.n();
+    let status = sktf2_unscaled::<T, false>(a, pivots, mode);
+    if (0..n).step_by(2).any(|i| {
+        let x = a.get(i, i + 1);
+        !x.finite() || x.scale_components() == [0., 0.]
+    }) {
+        return status;
+    }
+    let mut swaps = vec![PivotIndex1Based(0); n];
+    let retry = sktf2_unscaled::<T, false>(&mut SqMat::new(&mut scaled, n), &mut swaps, mode);
+    // A tiny unpaired entry may be exactly the separator that
+    // underflowed. Keep its INFO for callers with the strict contract.
+    // Callers inspecting the paired pivots can still use the factors.
+    if (retry.is_ok() || retry == status)
+        && (0..n)
+            .step_by(2)
+            .all(|i| scaled[i + n * (i + 1)].scale_components() != [0., 0.])
+        && scale.restore_factors(&mut scaled, &swaps)
+    {
+        let lda = a.lda();
+        for j in 1..n {
+            a.as_mut_slice()[j * lda..][..j].copy_from_slice(&scaled[j * n..][..j]);
+        }
+        pivots.copy_from_slice(&swaps);
+    }
+    status
+}
+
+fn sktf2_unscaled<T: UpperRank2Kernel, const PARTIAL: bool>(
+    a: &mut SqMat<'_, T>,
+    pivots: &mut [PivotIndex1Based],
+    mode: FactorizationMode,
+) -> Result<(), usize> {
+    let n = a.n();
+    assert_eq!(pivots.len(), n, "pivots length must equal matrix side");
     let mut info: Option<usize> = None;
 
     // Julia: for i in 1:n; iPiv[i] = i

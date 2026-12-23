@@ -29,6 +29,9 @@ fn cases<T: TestScalar>() -> Vec<Case> {
 
     // Expansion along the first row forces the product of edges 0,2,4.
     // Reversing the five edges changes only the order of its factors.
+    // Keep an ordinary chain alongside the range cases. On a 1024-thread
+    // launch the Pfaffian alone can be right with an incomplete inverse.
+    both([p(3), p(2), p(1), p(0), p(-1)], Value(p(3)));
     for &phase in &phases[..count] {
         for s in [-1, 1] {
             let a = phase * p(800 * s);
@@ -187,5 +190,8 @@ fn batched_products_and_panel_inverse_residuals() {
             run::<C>(&mut engine, n, "pfinv_reference_c64");
         }
     }
-    run::<f64>(&mut engine, 128, "pfinv_f64_wide");
+    // Exercise both the tiled and full final products on a wide block.
+    for n in [128, 130] {
+        run::<f64>(&mut engine, n, "pfinv_f64_wide");
+    }
 }

@@ -13,8 +13,9 @@
 //!
 //! For `status != Ok` the inverse plane is zero-filled; a zero-pivot plane reports `pf = 0`
 //! (pfapack's `pfaffian_ltl` contract) and a non-finite plane reports the computed value.
-//! When a rank-two update overflows, the same backend can retry that plane with
-//! reversible diagonal scaling. The first zero separator still counts as a zero pivot.
+//! When a rank-two update leaves the binary64 range, the same backend can retry
+//! that plane with reversible diagonal scaling. Keep the first zero separator
+//! unless exact cofactors rule it out and both inverse products pass.
 //! If the scaled inverse overflows, a recovered finite Pfaffian is returned
 //! with [`PlaneStatus::NonFinite`] and a zero-filled inverse.
 //! A row with one nonzero enforces exact zeros in both inverse triangles.
@@ -142,28 +143,44 @@ impl Backend {
         }
     }
 
-    // A reverse-order retry must never change an existing failure
-    // such as #423's first zero separator. Only the affected successful
-    // plane is reevaluated, using the same provider and inverse checks.
+    // Keep the #423 diagnostic unless exact cofactors rule it out.
+    // Retry the same provider through the inverse before restoring
+    // the order or binary scale.
     #[cold]
     fn retry_rank_update<T: PfScalar>(
         &self,
-        reversed: Vec<T>,
+        (plan, candidate): (pfapack::range::RankUpdate, Vec<T>),
         input: &[T],
         n: usize,
         pf: &mut T,
         inv: &mut [T],
+        status: &mut PlaneStatus,
     ) -> Result<()> {
-        let (values, mut inverse, outcomes) = self.run(reversed, n, 1)?;
+        use pfapack::range::RankUpdate;
+        if *status != PlaneStatus::Ok && !matches!(plan, RankUpdate::Reordered(_)) {
+            return Ok(());
+        }
+        let (values, mut inverse, outcomes) = self.run(candidate, n, 1)?;
         if outcomes[0] != PlaneStatus::Ok || exceeds_range(values[0], input, n) {
             return Ok(());
         }
-        inverse.reverse();
-        if pfapack::range::restore_forced_zeros(n, |r, c| input[r + c * n], &mut inverse) {
-            *pf = values[0];
-            for (out, x) in inv.iter_mut().zip(inverse) {
-                *out = -x;
+        let value = match *status {
+            PlaneStatus::ZeroPivot { row } => {
+                plan.restore_after_separator(values[0], &mut inverse, input, row)
             }
+            _ => plan.restore(values[0], &mut inverse, inv),
+        };
+        let Some(value) = value else {
+            return Ok(());
+        };
+        // A balanced restoration already verified both triangles
+        // against its original support, including every finite lane.
+        if !matches!(plan, RankUpdate::Reverse)
+            || pfapack::range::restore_forced_zeros(n, |r, c| input[r + c * n], &mut inverse)
+        {
+            *pf = value;
+            inv.copy_from_slice(&inverse);
+            *status = PlaneStatus::Ok;
         }
         Ok(())
     }
@@ -288,17 +305,23 @@ pub fn pfaffian_inverse_batched<T: PfScalar>(
             plane.fill(T::zero_value());
             continue;
         }
-        if *outcome == PlaneStatus::Ok {
-            // Roundoff in a forced zero can spoil A * inv even when
-            // every intermediate is far below overflow (#1454).
-            if pfapack::range::restore_forced_zeros(n, |r, c| input[r + c * n], plane) {
-                if let Some(a) = pfapack::range::reversed_rank_update(n, input) {
-                    backend.retry_rank_update(a, input, n, &mut pf[i], plane)?;
-                }
-                continue;
-            }
+        // Roundoff in a forced zero can spoil A * inv even when
+        // every intermediate is far below overflow (#1454).
+        if *outcome == PlaneStatus::Ok
+            && !pfapack::range::restore_forced_zeros(n, |r, c| input[r + c * n], plane)
+        {
             *outcome = PlaneStatus::NonFinite;
             plane.fill(T::zero_value());
+        }
+        if *outcome == PlaneStatus::Ok
+            || matches!(*outcome, PlaneStatus::ZeroPivot { row } if row.is_multiple_of(2))
+        {
+            if let Some(retry) = pfapack::range::RankUpdate::prepare(n, input) {
+                backend.retry_rank_update(retry, input, n, &mut pf[i], plane, outcome)?;
+            }
+            if *outcome == PlaneStatus::Ok {
+                continue;
+            }
         }
         backend.retry_growth(input, n, &mut pf[i], plane, outcome)?;
     }

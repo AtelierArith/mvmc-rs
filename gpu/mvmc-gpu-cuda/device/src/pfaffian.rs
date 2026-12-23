@@ -14,6 +14,7 @@ pub(crate) use scalar::*;
 use tiny::Pivot;
 
 mod dense;
+mod equilibrate;
 mod panel;
 pub(crate) use dense::*;
 pub(crate) use panel::*;

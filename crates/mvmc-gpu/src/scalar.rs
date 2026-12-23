@@ -10,6 +10,8 @@ use crate::PlaneStatus;
 pub(crate) mod private {
     use super::*;
 
+    pub type QuotientStep<T> = fn(T, (T, T, T), T, T) -> Option<T>;
+
     /// Sealed implementation surface of [`PfScalar`](super::PfScalar).
     pub trait Impl:
         pfapack::range::ScaleScalar
@@ -23,6 +25,7 @@ pub(crate) mod private {
         const ZERO: Self;
         const ONE: Self;
         const IS_COMPLEX: bool;
+        const RECOVER_QUOTIENT: QuotientStep<Self>;
         /// Number of `f64` lanes per element (1 real, 2 complex).
         const LANES: usize;
         fn finite(self) -> bool;
@@ -53,6 +56,8 @@ impl Impl for f64 {
     const ZERO: Self = 0.0;
     const ONE: Self = 1.0;
     const IS_COMPLEX: bool = false;
+    const RECOVER_QUOTIENT: private::QuotientStep<Self> =
+        pfapack::utu2::recover_tridiagonal_quotient;
     const LANES: usize = 1;
     fn finite(self) -> bool {
         self.is_finite()
@@ -60,7 +65,7 @@ impl Impl for f64 {
     fn pfapack_plane(a: &mut [f64], n: usize, ws: &mut PlaneWorkspace<f64>) -> (f64, PlaneStatus) {
         let info = {
             let mut sm = SqMat::new(&mut *a, n);
-            pfapack::dsktf2(&mut sm, &mut ws.pivots)
+            pfapack::ltl::dsktf2_unscaled(&mut sm, &mut ws.pivots)
         };
         if let Err(row) = info {
             a.fill(Self::ZERO);
@@ -103,6 +108,8 @@ impl Impl for Complex64 {
     const ZERO: Self = Complex64::new(0.0, 0.0);
     const ONE: Self = Complex64::new(1.0, 0.0);
     const IS_COMPLEX: bool = true;
+    const RECOVER_QUOTIENT: private::QuotientStep<Self> =
+        pfapack::utu2::recover_tridiagonal_quotient;
     const LANES: usize = 2;
     fn finite(self) -> bool {
         self.re.is_finite() && self.im.is_finite()
@@ -114,7 +121,11 @@ impl Impl for Complex64 {
     ) -> (Complex64, PlaneStatus) {
         let info = {
             let mut sm = SqMat::new(&mut *a, n);
-            pfapack::zsktf2(&mut sm, &mut ws.pivots)
+            pfapack::ltl::zsktf2_unscaled(
+                &mut sm,
+                &mut ws.pivots,
+                pfapack::ltl::FactorizationMode::Scaled,
+            )
         };
         if let Err(row) = info {
             a.fill(Self::ZERO);

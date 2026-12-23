@@ -54,6 +54,16 @@ pub(super) unsafe fn warp_argmax(mut best: f64, mut index: i32) -> (f64, i32) {
     (best, index)
 }
 
+/// One f64 score and one i32 index for each of up to 32 warps.
+/// The inverse-only paired solve uses the first 24 i32 words of values,
+/// leaving the balanced row sets in the remaining storage throughout.
+#[inline(always)]
+pub(super) unsafe fn pivot_scratch() -> (*mut f64, *mut i32) {
+    let values = shared!(pivot_values, [f64; 32]).cast::<f64>();
+    let indices = shared!(pivot_indices, [i32; 32]).cast::<i32>();
+    (values, indices)
+}
+
 /// First maximum over begin..end. Each block contains whole warps.
 /// Return -1 on an all-zero column and -2 on a nonfinite component.
 pub(crate) unsafe fn resident_block_argmax<T: ResidentScalar>(
@@ -61,15 +71,41 @@ pub(crate) unsafe fn resident_block_argmax<T: ResidentScalar>(
     begin: i32,
     end: i32,
 ) -> i32 {
-    let values = shared!(pivot_values, [f64; 32]).cast::<f64>();
-    let indices = shared!(pivot_indices, [i32; 32]).cast::<i32>();
+    block_argmax::<T, true>(x, begin, end)
+}
+
+pub(super) const PAIRED_WARPS: i32 = 8;
+
+pub(super) unsafe fn block_argmax<T: ResidentScalar, const FULL: bool>(
+    x: *const T,
+    begin: i32,
+    end: i32,
+) -> i32 {
+    let (values, indices) = pivot_scratch();
+    let indices = if FULL {
+        indices
+    } else {
+        values.at(PAIRED_WARPS).cast::<i32>()
+    };
     let lane = tid() & 31;
     let warp = tid() >> 5;
-    let warps = block_dim() >> 5;
+    // Existing resident launches use at most eight warps. Larger blocks
+    // still cover every row and resolve ties by the smallest index.
+    let threads = if FULL {
+        block_dim()
+    } else {
+        min(block_dim(), 32 * PAIRED_WARPS)
+    };
+    let warps = threads >> 5;
     let mut best = -1.0;
     let mut index = end;
     let mut nonfinite = false;
-    for i in block_range(begin, end) {
+    let first = if FULL || warp < warps {
+        begin + tid()
+    } else {
+        end
+    };
+    for i in strided(first, end, threads) {
         let z = *x.at(i);
         // A finite pair can have an infinite IZAMAX score. Retain its
         // score and resolve ties by index, checking components separately.
@@ -81,7 +117,7 @@ pub(crate) unsafe fn resident_block_argmax<T: ResidentScalar>(
         }
     }
     let (best, index) = warp_argmax(best, index);
-    if lane == 0 {
+    if lane == 0 && (FULL || warp < warps) {
         *values.at(warp) = best;
         *indices.at(warp) = index;
     }
@@ -210,6 +246,13 @@ pub(crate) unsafe fn resident_block_pfaffian<T: ResidentScalar>(
 }
 pub(crate) use resident_block_pfaffian as rc_block_pfaffian;
 
+/// A rebuild may publish a certified Pfaffian. A BackFlow move used
+/// its trial value for acceptance, so the inverse may only verify it.
+pub(crate) enum InversePfaffian<'a, T> {
+    Rebuild(&'a mut T),
+    Trial(&'a T),
+}
+
 /// Gauss–Jordan inverse with partial pivoting. A is destroyed and Y
 /// receives A^-1. The first n entries of col hold a snapshot for each
 /// column elimination. The paired fallback can use all 2n entries.
@@ -219,6 +262,7 @@ pub(crate) unsafe fn resident_block_inverse<T: ResidentScalar>(
     y: *mut T,
     n: i32,
     col: *mut T,
+    pf: InversePfaffian<'_, T>,
 ) -> i32 {
     let factor = shared!(dense_inverse_scale, Complex).cast::<T>();
     let mut tiny = false;
@@ -229,22 +273,40 @@ pub(crate) unsafe fn resident_block_inverse<T: ResidentScalar>(
         tiny |= entry.tiny();
         extreme |= panel::inverse_risk(entry);
     }
+    let mut row_scaled = false;
     if sync_or(tiny || extreme) {
         // Gauss–Jordan can form a rounded subnormal z/p, then invert it.
         // Reuse the paired solver on the original matrix for direct p/z.
         // This vote also publishes the identity to the whole block.
-        if T::COMPLEX && sync_or(tiny) {
+        let (mut order, balanced) = equilibrate::ordered::<T, true>(a, y, n);
+        row_scaled = order == panel::Order::ScaledRows;
+        if row_scaled && equilibrate::cycle::capture(a, n, col.cast()) {
+            let trial = match pf {
+                InversePfaffian::Rebuild(_) => None,
+                InversePfaffian::Trial(value) => Some(*value),
+            };
+            if let Some(exact) = equilibrate::cycle::solve(y, n, col.cast(), trial) {
+                if let InversePfaffian::Rebuild(value) = pf {
+                    *value = exact;
+                }
+                return 1;
+            }
+            // A range or trial check failed. Restore the identity for Gauss–Jordan.
+            for (index, r, c) in plane_cells(n) {
+                *y.at(index) = if r == c { T::ONE } else { T::ZERO };
+            }
+            sync();
+        }
+        if !row_scaled && !balanced && T::COMPLEX && sync_or(tiny) {
             return panel::paired_inverse_direct(a, y, n, col);
         }
-        let mut order = if T::COMPLEX {
-            panel::amplified::<T, false>(a, n)
-        } else {
-            panel::Order::Unchanged
-        };
-        if order == panel::Order::Unchanged {
-            order = panel::direct_order(a, n);
+        if !row_scaled && !balanced && T::COMPLEX {
+            let amplified = panel::amplified::<T, false>(a, n);
+            if amplified != panel::Order::Unchanged {
+                order = amplified;
+            }
         }
-        if order != panel::Order::Unchanged {
+        if !row_scaled && (balanced || order != panel::Order::Unchanged) {
             let reverse = order == panel::Order::FromEnd;
             if reverse {
                 panel::reverse(a, n);
@@ -253,13 +315,30 @@ pub(crate) unsafe fn resident_block_inverse<T: ResidentScalar>(
             if ok != 0 && reverse {
                 panel::reverse(y, n);
             }
+            if ok != 0 && balanced {
+                equilibrate::restore_order(y, a, n);
+                return i32::from(equilibrate::restore(y, n));
+            }
             return ok;
         }
     }
     for k in 0..n {
-        let p = resident_block_argmax(a.at(k * n), k, n);
+        let mut p = resident_block_argmax(a.at(k * n), k, n);
         if p < 0 {
             return 0;
+        }
+        // For a second path around a large pivot, a chord can cancel
+        // one triangle of the small inverse entry. Prefer the diagonal
+        // when its scaled pivot score is one, i.e. it attains its own
+        // active row maximum. Read the row before any lane can swap it.
+        if row_scaled && p != k {
+            let diagonal = (*a.at(k + k * n)).max_component();
+            if diagonal >= f64::MIN_POSITIVE
+                && (k + 1..n).all(|c| (*a.at(k + c * n)).max_component() <= diagonal)
+            {
+                p = k;
+            }
+            sync();
         }
         if p != k {
             for c in block_range(0, n) {
@@ -388,11 +467,11 @@ pub(crate) unsafe fn resident_refactor_walker<T: ResidentScalar>(
             continue;
         }
         resident_gather(fac, rs, n, -1, -1, slater, q, n2);
-        let p = resident_block_pfaffian(fac, n, vec, vec.at(n));
+        let mut p = resident_block_pfaffian(fac, n, vec, vec.at(n));
         let mut ok = i32::from(p.finite() && p.score() != 0.0);
         if ok != 0 {
             resident_gather(fac, rs, n, -1, -1, slater, q, n2);
-            ok = resident_block_inverse(fac, work, n, vec);
+            ok = resident_block_inverse(fac, work, n, vec, InversePfaffian::Rebuild(&mut p));
         }
         if ok != 0 {
             ok = publish_inverse(

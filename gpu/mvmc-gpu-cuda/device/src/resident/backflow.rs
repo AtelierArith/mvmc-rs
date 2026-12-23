@@ -221,7 +221,8 @@ impl ResidentBackflow {
         for q in 0..nq {
             let candidate = fac.at(q as usize * plane);
             self.gather(candidate, occ, rs, n, -1, -1, q);
-            if rc_block_inverse(candidate, work, n, vec) == 0
+            let accepted = InversePfaffian::Trial(&*trial.at(q));
+            if rc_block_inverse(candidate, work, n, vec, accepted) == 0
                 || rc_publish_inverse(candidate, work, n) == 0
             {
                 return 0;

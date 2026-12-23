@@ -43,13 +43,15 @@ use crate::{BatchOutput, Error, PfScalar, PlaneStatus};
 
 type R<X> = tenferro_tensor::Result<X>;
 
-// Preserve an exact divisor for the next row's signed-unit products
-// only at risk of overflow. Ordinary batches allocate nothing here.
+// Preserve the divisor for signed-unit products near overflow (#1514)
+// and the operands of a tiny quotient in a large-pivot row (#1515).
+// Ordinary batches allocate nothing here.
 #[derive(Default)]
-struct RowDivisions {
+struct RowDivisions<T> {
     max_edge: f64,
     large_products: bool,
     units: Vec<(usize, Complex64)>,
+    tiny: Vec<(usize, T, T)>,
 }
 
 struct Ops<'a, T: PfScalar> {
@@ -403,9 +405,10 @@ impl<'a, T: PfScalar> Ops<'a, T> {
         &mut self,
         rhs: &Tensor,
         pivot: &Tensor,
-        divisions: &mut RowDivisions,
+        divisions: &mut RowDivisions<T>,
     ) -> R<Tensor> {
         divisions.units.clear();
+        divisions.tiny.clear();
         let mut result = self.div(rhs, pivot)?;
         if T::IS_COMPLEX {
             for (q, &z) in pivot.as_slice::<Complex64>()?.iter().enumerate() {
@@ -427,6 +430,25 @@ impl<'a, T: PfScalar> Ops<'a, T> {
                 }
             }
         }
+        // Only inspect the tensor row of a plane with a very large
+        // divisor. A zero quotient can hide a nonzero numerator.
+        for (q, &d) in pivot.as_slice::<T>()?.iter().enumerate() {
+            let [x, y] = d.scale_components();
+            if x.abs().max(y.abs()) > f64::MIN_POSITIVE.sqrt().recip() {
+                let span = q * self.n..(q + 1) * self.n;
+                let src = &rhs.as_slice::<T>()?[span.clone()];
+                let dst = &result.as_slice::<T>()?[span];
+                for (j, (&a, &b)) in src.iter().zip(dst).enumerate() {
+                    if a != T::ZERO
+                        && b.scale_components()
+                            .into_iter()
+                            .all(|v| v.abs() < f64::MIN_POSITIVE)
+                    {
+                        divisions.tiny.push((q * self.n + j, a, d));
+                    }
+                }
+            }
+        }
         Ok(result)
     }
 
@@ -437,7 +459,7 @@ impl<'a, T: PfScalar> Ops<'a, T> {
         previous: &Tensor,
         edge: &Tensor,
         pivot: &Tensor,
-        divisions: &mut RowDivisions,
+        divisions: &mut RowDivisions<T>,
     ) -> R<Tensor> {
         let mut product = self.mul(previous, edge)?;
         let mut scaled = Vec::new();
@@ -469,6 +491,7 @@ impl<'a, T: PfScalar> Ops<'a, T> {
         } else {
             Vec::new()
         };
+        let tiny = std::mem::take(&mut divisions.tiny);
         let result = self.divide_row(&numerator, pivot, divisions)?;
         let mut result = if finite {
             result
@@ -549,6 +572,16 @@ impl<'a, T: PfScalar> Ops<'a, T> {
                 &num[span],
                 out,
             );
+        }
+        if !tiny.is_empty() {
+            let values = result.as_slice_mut::<T>()?;
+            for (i, a, d) in tiny {
+                let q = i / self.n;
+                let e = if FORWARD { -edges[q] } else { edges[q] };
+                if let Some(next) = T::RECOVER_QUOTIENT(rhs[i], (prev[i], a, d), e, divisors[q]) {
+                    values[i] = next;
+                }
+            }
         }
         Ok(result)
     }

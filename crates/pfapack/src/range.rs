@@ -1,21 +1,24 @@
 //! Exact inverse zeros and binary scaling for skew factorizations.
 //!
 //! A full rank-two update may need an entry larger than the output type
-//! even when both Pf(A) and A⁻¹ are representable. Try this transformation
-//! only after a numerical failure. A tiny panel multiplier can instead
-//! leave a finite but inaccurate result. Successful ordinary solves keep
-//! their original pivot order and rounding.
+//! even when both Pf(A) and A⁻¹ are representable. The growth retry
+//! follows a numerical failure. A tiny panel multiplier can instead
+//! leave a finite but inaccurate result. Balance only extreme rows
+//! at risk and keep ordinary solves in their original arithmetic order.
 
 use num_complex::Complex64;
 
+mod balance;
+mod cofactor;
 mod product;
+mod separator;
 mod tridiagonal;
 pub(crate) use product::PivotScale;
 pub use product::{recover_tridiagonal_product, PivotProducts};
 #[cfg(feature = "faer-backend")]
 pub(crate) use tridiagonal::extreme;
 pub(crate) use tridiagonal::{repair_step, tiny_factor};
-pub use tridiagonal::{repair_tridiagonal_row, reversed_rank_update};
+pub use tridiagonal::{repair_tridiagonal_row, RankUpdate};
 
 /// Scalars supported by the skew range retry.
 pub trait ScaleScalar:
@@ -138,6 +141,17 @@ pub(crate) fn visit_forced_pairs<T: ScaleScalar>(
     require_large: bool,
     mut visit: impl FnMut(T, bool, bool) -> bool,
 ) -> bool {
+    visit_forced_edges(n, upper, require_large, |x, odd, last, _, _| {
+        visit(x, odd, last)
+    })
+}
+
+fn visit_forced_edges<T: ScaleScalar>(
+    n: usize,
+    upper: impl Fn(usize, usize) -> T,
+    require_large: bool,
+    mut visit: impl FnMut(T, bool, bool, usize, usize) -> bool,
+) -> bool {
     let edge = |i: usize, j: usize| upper(i.min(j), i.max(j));
     let mut degree = vec![0usize; n];
     let mut large = false;
@@ -171,7 +185,7 @@ pub(crate) fn visit_forced_pairs<T: ScaleScalar>(
             .iter()
             .filter(|&&d| d != 0)
             .count();
-        if !visit(edge(i, j), crossings % 2 != 0, k + 1 == n / 2) {
+        if !visit(edge(i, j), crossings % 2 != 0, k + 1 == n / 2, i, j) {
             return false;
         }
         degree[i] = 0;
@@ -387,11 +401,21 @@ pub fn restore_forced_zeros<T: ScaleScalar>(
         && InverseSupport::restore_finite_from_upper(n, upper, plane)
 }
 
+// A power-of-two shift must be exactly reversible even for
+// subnormal inputs and when only one complex component is tiny.
+fn exact_shift<T: ScaleScalar>(x: T, factor: f64) -> Option<T> {
+    let y = x * factor;
+    (y.scale_components().into_iter().all(f64::is_finite)
+        && (y * (1. / factor)).scale_components() == x.scale_components())
+    .then_some(y)
+}
+
 /// Per-row factors of a diagonal congruence C = D A D.
 ///
-/// Only rows with a large strict upper entry are halved. A uniform matrix
-/// rescaling could overflow a large inverse entry on unrelated rows.
+/// The overflow retry halves only rows with a large strict upper entry.
+/// A separate balanced solve can also raise tiny rows before elimination.
 pub struct SkewScale {
+    balanced: bool,
     factors: Vec<f64>,
     support: InverseSupport,
 }
@@ -424,7 +448,11 @@ impl SkewScale {
         }
         let factors = factors?;
         let support = InverseSupport::from_upper(n, |i, j| a[i + j * n])?;
-        Some(Self { factors, support })
+        Some(Self {
+            balanced: false,
+            factors,
+            support,
+        })
     }
 
     /// Form both triangles of C from the strict upper entries of A.
@@ -439,16 +467,9 @@ impl SkewScale {
         for (j, &dj) in self.factors.iter().enumerate() {
             a[j + n * j] = T::default();
             for (i, &di) in self.factors[..j].iter().enumerate() {
-                let x = a[i + n * j];
-                let factor = di * dj;
-                let y = x * factor;
-                // Exact reversibility of a power-of-two shift, including
-                // subnormal inputs. No approximate comparison suffices.
-                if !y.scale_components().into_iter().all(f64::is_finite)
-                    || (y * (1. / factor)).scale_components() != x.scale_components()
-                {
+                let Some(y) = exact_shift(a[i + n * j], di * dj) else {
                     return false;
-                }
+                };
                 a[i + n * j] = y;
                 a[j + n * i] = -y;
             }
@@ -460,10 +481,13 @@ impl SkewScale {
     /// Reject a zero or nonfinite result.
     #[cold]
     pub fn restore_pfaffian<T: ScaleScalar>(&self, mut pf: T) -> Option<T> {
-        // Accumulate on the value so 1/det(D) need not itself fit.
-        for &d in &self.factors {
-            if d < 1. {
-                pf = pf * 2.;
+        // Balanced scales have det(D) = 1. For overflow recovery
+        // accumulate on the value so 1/det(D) need not itself fit.
+        if !self.balanced {
+            for &d in &self.factors {
+                if d < 1. {
+                    pf = pf * 2.;
+                }
             }
         }
         let parts = pf.scale_components();
@@ -477,26 +501,74 @@ impl SkewScale {
     /// An inverse carrying the sampler's minus sign keeps that sign.
     /// Restore exact structural zeros before the range check. Discard
     /// the work buffer on failure. Reject a zero or nonfinite Pfaffian,
-    /// a nonfinite inverse or loss of any other nonzero component.
+    /// or a nonfinite inverse. Overflow recovery must preserve every
+    /// other nonzero lane. A balanced solve can round an unrepresentable
+    /// final component to signed zero after recovering its dependents.
     #[cold]
     pub fn restore<T: ScaleScalar>(&self, pf: T, inv: &mut [T]) -> Option<T> {
+        self.restore_checked(pf, inv, None, None)
+    }
+
+    #[cold]
+    fn restore_checked<T: ScaleScalar>(
+        &self,
+        pf: T,
+        inv: &mut [T],
+        original: Option<&[T]>,
+        path: Option<&cofactor::SparsePath>,
+    ) -> Option<T> {
         let n = self.factors.len();
         let inv = inv.get_mut(..n * n)?;
         let pf = self.restore_pfaffian(pf)?;
         if !self.support.restore(inv) {
             return None;
         }
-        for (col, &dj) in inv.chunks_exact_mut(n).zip(&self.factors) {
-            for (x, &di) in col.iter_mut().zip(&self.factors) {
+        for (j, (col, &dj)) in inv.chunks_exact_mut(n).zip(&self.factors).enumerate() {
+            for (i, (x, &di)) in col.iter_mut().zip(&self.factors).enumerate() {
                 let before = x.scale_components();
-                let y = *x * (di * dj);
+                // A unique large shift can make D[i]² overflow.
+                // An exactly zero skew diagonal needs no rescaling.
+                if i == j && before == [0., 0.] {
+                    continue;
+                }
+                let factor = di * dj;
+                let y = *x * factor;
                 let after = y.scale_components();
                 if before
                     .into_iter()
                     .zip(after)
-                    .any(|(a, b)| !b.is_finite() || (a != 0. && b == 0.))
+                    .any(|(a, b)| !b.is_finite() || (!self.balanced && a != 0. && b == 0.))
                 {
                     return None;
+                }
+                if let Some(previous) = original {
+                    // A representable inverse entry can itself become
+                    // subnormal or zero in C⁻¹. If the first solve's
+                    // nonzero lane rounds to that value in C⁻¹, the
+                    // retry may have lost information.
+                    let old = previous[i + n * j].scale_components();
+                    for lane in 0..2 {
+                        let amplified = factor > 1.
+                            && before[lane].abs() < f64::MIN_POSITIVE
+                            && old[lane] != after[lane]
+                            && old[lane] / factor == before[lane];
+                        // A changed pivot order can also erase an
+                        // intermediate product between two untouched
+                        // rows. Keep a nonzero lane corroborated by
+                        // the other triangle in the original solve unless
+                        // the input proves it must round to zero.
+                        let unscaled = di == 1.
+                            && dj == 1.
+                            && after[lane] == 0.
+                            && old[lane] != 0.
+                            && old[lane] == -previous[j + n * i].scale_components()[lane];
+                        if (amplified || unscaled)
+                            && (after != [0.; 2]
+                                || !path.is_some_and(|proof| proof.rounds_to_zero(i, j)))
+                        {
+                            return None;
+                        }
+                    }
                 }
                 *x = y;
             }

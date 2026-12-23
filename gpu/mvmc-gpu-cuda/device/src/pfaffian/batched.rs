@@ -507,22 +507,25 @@ impl<T: PfScalar> Plane<T> {
         for i in block_range(0, self.n) {
             *s.piv.at(i) = i;
         }
-        let input =
-            if RETRY || T::Real::MAX_EXPONENT != f64::MAX_EXP || self.n < 4 || self.n & 1 != 0 {
-                sync();
-                Support::Dense
-            } else {
-                growth::prepare_input(self.a, self.w, self.n, forced)
-            };
-        let reversed = input == Support::Reversed;
-        let preserved = input == Support::Preserved || reversed;
+        let input = if RETRY || self.n < 4 || self.n & 1 != 0 {
+            sync();
+            Support::Dense
+        } else {
+            growth::prepare_input(self.a, self.w, self.n, forced)
+        };
+        let reversed = matches!(input, Support::Reversed | Support::BalancedReversed);
+        let balanced = matches!(input, Support::Balanced | Support::BalancedReversed);
+        let preserved = T::Real::MAX_EXPONENT == f64::MAX_EXP
+            && matches!(input, Support::Preserved | Support::Reversed);
         let info = self.factor::<L>(s);
         if tid() == 0 {
             *status = self.factor_status::<RETRY>(s.piv, info, preserved, s.idx);
             *self.status = *status;
         }
         sync();
-        if (reversed && *status != 0) || (preserved && growth::factor_overflow(self.a, self.n)) {
+        if (preserved && reversed && *status != 0)
+            || (preserved && growth::factor_overflow(self.a, self.n))
+        {
             return false;
         }
         if *status != 0 || input == Support::Singular {
@@ -533,6 +536,19 @@ impl<T: PfScalar> Plane<T> {
             return true;
         }
 
+        // Keep INFO and the factorization's zero/nonfinite checks.
+        // W retains the cycle descriptor until triangular_inverse reuses it.
+        if input == Support::Cycle {
+            if let Some(pf) = equilibrate::cycle::solve(self.out, self.n, self.w.cast(), None) {
+                if tid() == 0 {
+                    *self.pf = pf;
+                }
+                return true;
+            }
+            // An early range check may skip the solve's final vote.
+            // Finish reading the descriptor before W is cleared.
+            sync();
+        }
         self.triangular_inverse(s.vt);
         self.solve::<false>(s.vt);
         // Compose pivots in ascending order while the other lanes finish C.
@@ -563,12 +579,22 @@ impl<T: PfScalar> Plane<T> {
             } = self;
             Self::retry_inverse(a, w, out, pf, status, n, s.vt, s.idx, info != 0);
         }
-        if input != Support::Dense {
+        if reversed {
             sync();
-            if reversed {
-                panel::reverse(self.out, self.n);
-            }
+            panel::reverse(self.out, self.n);
+        }
+        if balanced {
+            equilibrate::restore_order(self.out, self.a, self.n);
+        }
+        if input != Support::Dense && T::Real::MAX_EXPONENT == f64::MAX_EXP {
+            sync();
             support::clear_forced(self.out, self.n, forced);
+        }
+        if balanced && !equilibrate::restore(self.out, self.n) {
+            if tid() == 0 {
+                *self.status = -1;
+            }
+            self.clear_inverse();
         }
         true
     }
@@ -644,7 +670,7 @@ impl<T: ResidentScalar> Plane<T> {
         for (i, j, k) in plane_cells(n) {
             let value = *a.at(i);
             *w.at(i) = value;
-            tiny |= value.tiny();
+            tiny |= value.tiny() || equilibrate::tiny_edge(value);
             extreme |= panel::inverse_risk(value);
             if EXACT_RATIOS {
                 zero |= j < k && value == T::ZERO;
@@ -672,8 +698,8 @@ impl<T: ResidentScalar> Plane<T> {
                     }
                 }
             }
-        } else {
-            sync();
+        } else if sync_or(tiny) {
+            return false;
         }
         let pf =
             resident_panel_pfaffian::<T, true>(a, n, tau, u, out, diagonal, permutation, status);
@@ -753,7 +779,10 @@ pub unsafe extern "ptx-kernel" fn pfinv_f64_wide(
     st: *mut i32,
     n: i32,
 ) {
-    body_f64(a, w, out, pf, st, n);
+    // The host launches this entry only for even n >= 128. Its scratch
+    // has one reduction slot per warp, so specialize the entry to Wide
+    // and keep the generic and panel reductions out of the 1024-thread kernel.
+    Plane::at_block(a, w, out, pf, st, n).reference::<Wide>();
 }
 
 #[no_mangle]

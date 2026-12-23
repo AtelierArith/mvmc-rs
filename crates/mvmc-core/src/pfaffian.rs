@@ -20,8 +20,9 @@
 //!    "store column-major" comment in `calculate_m_all.jl`).
 //! 2. Bail with [`CalcMAllError::AllZero`] if the assembled matrix is
 //!    numerically zero (matches upstream's `max_abs2 < 1e-28` guard).
-//! 3. LTL-decompose via [`pfapack::dsktf2`], [`pfapack::zsktf2_c_compat`],
-//!    [`pfapack::zsktf2_turbo`] or [`pfapack::zsktf2_fsz`].
+//! 3. LTL-decompose via [`pfapack::ltl::dsktf2_unscaled`] or
+//!    [`pfapack::ltl::zsktf2_unscaled`], carrying any necessary
+//!    equilibration through the inverse solve.
 //! 4. Pull the Pfaffian out with [`pfapack::utu2pfa_real`] /
 //!    [`pfapack::utu2pfa_complex`].
 //! 5. Solve the inverse with [`pfapack::utu2inv_real`] /
@@ -39,12 +40,10 @@
 #![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 
 use num_complex::Complex64;
-use pfapack::range::{
-    forced_pair_overflow, reversed_rank_update, InverseSupport, ScaleScalar, SkewScale,
-};
+use pfapack::ltl::{dsktf2_unscaled, zsktf2_unscaled, FactorizationMode};
+use pfapack::range::{forced_pair_overflow, InverseSupport, RankUpdate, ScaleScalar, SkewScale};
 use pfapack::{
-    dsktf2, utu2inv_complex, utu2inv_complex_fsz, utu2inv_real, utu2pfa_complex, utu2pfa_real,
-    zsktf2_c_compat, zsktf2_fsz, zsktf2_turbo, SqMat,
+    utu2inv_complex, utu2inv_complex_fsz, utu2inv_real, utu2pfa_complex, utu2pfa_real, SqMat,
 };
 
 use crate::state::{
@@ -840,7 +839,20 @@ fn calc_m_all_fsz(
                     pf,
                     n,
                     |a| assemble_inv_m_fsz(qp, sites, slater, a, |z| -z),
-                    |a, pf| invert_complex::<false, true>(qp, a, n, pf, ws),
+                    |a, pf, _upper_only| {
+                        // A rank retry has chosen the upper elimination
+                        // order. Running the lower panel again on the
+                        // scaled candidate can erase the same cofactor.
+                        #[cfg(feature = "faer-pfaffian")]
+                        if !_upper_only && n >= COMPLEX_COLMAT_MIN {
+                            ensure_workspace_complex(ws, n);
+                            if let Some(value) = faer_rebuild_complex(a, n, ws) {
+                                *pf = value;
+                                return Ok(());
+                            }
+                        }
+                        invert_complex::<false, true>(qp, a, n, pf, ws)
+                    },
                 )
             },
         )?
@@ -939,7 +951,7 @@ fn calc_m_all_plane_real<const NATIVE_STATUS: bool>(
             }
             Ok(())
         },
-        |a, pf| invert_real::<false>(qp, a, n_size, pf, ws),
+        |a, pf, _| invert_real::<false>(qp, a, n_size, pf, ws),
     )
 }
 
@@ -952,32 +964,32 @@ fn solve_slater_plane<T: ScaleScalar>(
     pf_slot: &mut T,
     n: usize,
     assemble: impl Fn(&mut [T]) -> Result<(), CalcMAllError>,
-    mut invert: impl FnMut(&mut [T], &mut T) -> Result<(), CalcMAllError>,
+    mut invert: impl FnMut(&mut [T], &mut T, bool) -> Result<(), CalcMAllError>,
 ) -> Result<(), CalcMAllError> {
     assemble(plane)?;
     // The upper solve destroys its input. Capture only exact constraints
     // and let the solver report its own INFO before acting on them.
     let support = InverseSupport::from_upper(n, |i, j| plane[i + j * n]);
-    let reversed = reversed_rank_update(n, plane);
+    let retry = RankUpdate::prepare(n, plane);
     let original = || {
         let mut a = vec![T::default(); n * n];
         assemble(&mut a)?;
         Ok::<_, CalcMAllError>(a)
     };
-    let mut solve = |a: &mut [T]| {
+    let mut solve = |a: &mut [T], upper_only| {
         let mut pf = T::default();
-        invert(a, &mut pf)?;
+        invert(a, &mut pf, upper_only)?;
         Ok(pf)
     };
-    let pf = match solve(plane) {
-        Ok(pf) => retry_rank_update(plane, reversed, |a| solve(a).ok()).unwrap_or(pf),
+    let pf = match solve(plane, false) {
+        Ok(pf) => retry_rank_update(plane, retry, |a| solve(a, true).ok()).unwrap_or(pf),
         // Near f64::MAX the final product can overflow even when every
         // individual paired pivot is finite.
         Err(error)
             if matches!(error, CalcMAllError::NonFinitePfaffian { .. })
                 || upper_overflowed(plane, n) =>
         {
-            retry_growth(plane, n, original()?, |a| solve(a).ok()).ok_or(error)?
+            retry_growth(plane, n, original()?, |a| solve(a, false).ok()).ok_or(error)?
         }
         Err(error) => return Err(error),
     };
@@ -996,17 +1008,16 @@ fn solve_slater_plane<T: ScaleScalar>(
 
 // A tiny ratio can round a rank-two update before the tridiagonal
 // solve sees it. Keep the original diagnostic and inverse until the
-// opposite order also returns a complete finite result.
+// transformed solve also returns a complete finite result.
 fn retry_rank_update<T: ScaleScalar>(
     plane: &mut [T],
-    reversed: Option<Vec<T>>,
+    retry: Option<(RankUpdate, Vec<T>)>,
     solve: impl FnOnce(&mut [T]) -> Option<T>,
 ) -> Option<T> {
-    let mut reversed = reversed?;
-    let pf = solve(&mut reversed)?;
-    for (out, x) in plane.iter_mut().zip(reversed.into_iter().rev()) {
-        *out = -x;
-    }
+    let (plan, mut candidate) = retry?;
+    let pf = solve(&mut candidate)?;
+    let pf = plan.restore(pf, &mut candidate, plane)?;
+    plane[..candidate.len()].copy_from_slice(&candidate);
     Some(pf)
 }
 
@@ -1119,7 +1130,7 @@ pub(crate) fn rebuild_real<const NEGATIVE_INVERSE: bool>(
     let len = n_size * n_size;
     ws.buf_m_real[..len].copy_from_slice(&plane[..len]);
     let pf = match rebuild_real_c::<NEGATIVE_INVERSE>(plane, n_size, ws) {
-        Ok(pf) => retry_rank_update(plane, reversed_rank_update(n_size, &ws.buf_m_real), |a| {
+        Ok(pf) => retry_rank_update(plane, RankUpdate::prepare(n_size, &ws.buf_m_real), |a| {
             rebuild_real_c::<NEGATIVE_INVERSE>(a, n_size, ws).ok()
         })
         .unwrap_or(pf),
@@ -1151,8 +1162,10 @@ fn rebuild_real_c<const NEGATIVE_INVERSE: bool>(
 ) -> Result<f64, RealRebuildError> {
     let mut a = SqMat::new(plane, n_size);
     let pivots = &mut ws.pivots[..n_size];
-    recover_separator(dsktf2(&mut a, pivots), &a, |x| x.is_finite() && x != 0.)
-        .map_err(RealRebuildError::ZeroPivot)?;
+    recover_separator(dsktf2_unscaled(&mut a, pivots), &a, |x| {
+        x.is_finite() && x != 0.
+    })
+    .map_err(RealRebuildError::ZeroPivot)?;
     let pf_value = utu2pfa_real(&a, pivots);
     if !pf_value.is_finite() {
         return Err(RealRebuildError::NonFinite(pf_value));
@@ -1234,7 +1247,7 @@ fn calc_m_all_plane_complex<const C_COMPAT: bool, const NATIVE_STATUS: bool>(
             }
             Ok(())
         },
-        |a, pf| invert_complex::<C_COMPAT, false>(qp, a, n_size, pf, ws),
+        |a, pf, _| invert_complex::<C_COMPAT, false>(qp, a, n_size, pf, ws),
     )
 }
 
@@ -1246,22 +1259,16 @@ fn invert_complex<const C_COMPAT: bool, const FSZ: bool>(
     ws: &mut PfaPackWorkspace,
 ) -> Result<(), CalcMAllError> {
     ensure_workspace_complex(ws, n_size);
-    #[cfg(feature = "faer-pfaffian")]
-    if FSZ {
-        if let Some(value) = faer_rebuild_complex(plane, n_size, ws) {
-            *pf_slot = value;
-            return Ok(());
-        }
-    }
     let pf_value = {
         let mut a = SqMat::new(&mut *plane, n_size);
-        let result = if FSZ {
-            zsktf2_fsz(&mut a, &mut ws.pivots[..n_size], fsz_divide)
+        let mode = if FSZ {
+            FactorizationMode::Fsz(fsz_divide)
         } else if C_COMPAT {
-            zsktf2_c_compat(&mut a, &mut ws.pivots[..n_size])
+            FactorizationMode::C
         } else {
-            zsktf2_turbo(&mut a, &mut ws.pivots[..n_size])
+            FactorizationMode::Turbo
         };
+        let result = zsktf2_unscaled(&mut a, &mut ws.pivots[..n_size], mode);
         recover_separator(result, &a, |x| x.is_finite() && x != Complex64::ZERO)
             .map_err(|info| CalcMAllError::ZeroPivot { qp, info })?;
         utu2pfa_complex(&a, &ws.pivots[..n_size])

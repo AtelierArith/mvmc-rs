@@ -66,9 +66,9 @@ fn full_rebuild_geometry_keeps_panel_and_reference_within_shared_limit() {
         ] {
             let (bytes, nt, shared) = rebuild_geometry(kernel, n, lanes);
             assert_eq!(nt % 32, 0);
-            // Include the static retry row bits, singleton partners and
+            // Include the static retry and balancing bits, singleton partners and
             // room for the existing pivot/product reduction variables.
-            let reserved = 32 * 4 + 2 * super::MAX_N + 1024;
+            let reserved = (32 + 96) * 4 + 2 * super::MAX_N + 1024;
             assert!(
                 shared as usize + reserved <= 48 * 1024,
                 "n={n} lanes={lanes} shared={shared}"
@@ -188,6 +188,13 @@ fn check<T: PfScalar + TestScalar>(engine: &mut CudaEngine, kernel: &str) {
                 assert!(actual[base..base + n * n * lanes].iter().all(|&x| x == 0.0));
                 continue;
             }
+            // f64::max in the norm checks below can discard a NaN.
+            assert!(
+                actual[base..base + n * n * lanes]
+                    .iter()
+                    .all(|x| x.is_finite()),
+                "n={n} plane={plane} nonfinite inverse"
+            );
             let mut norm_a = 0.0f64;
             let mut norm_inv = 0.0f64;
             let mut residual = 0.0f64;

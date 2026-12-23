@@ -384,7 +384,7 @@ fn solve_sktd_direct<T: BlasScalar>(
         .chunks_exact(n)
         .zip(c.as_mut_slice().chunks_exact_mut(n))
     {
-        solve_column::<T, false>(vt, rhs, out, divide);
+        solve_column::<T, false>(vt, rhs, out, divide, |_, _, _, _| {});
     }
 }
 
@@ -395,6 +395,7 @@ fn solve_column<T: BlasScalar, const REPLAY: bool>(
     b: &[T],
     c: &mut [T],
     divide: fn(T, T) -> T,
+    mut carry: impl FnMut(usize, T, T, T),
 ) {
     let n = b.len();
     // Keep the preceding numerator to avoid multiplying a rounded
@@ -403,9 +404,12 @@ fn solve_column<T: BlasScalar, const REPLAY: bool>(
     let mut changed = !REPLAY;
     if changed {
         c[1] = divide(numerator, -vt[0]);
+    } else {
+        carry(1, numerator, -vt[0], c[1]);
     }
     for i in (2..n).step_by(2) {
         let previous = c[i - 1];
+        let previous_num = numerator;
         let (product, exact) =
             previous.pivot_product(numerator, -vt[i - 2], vt[i - 1], b[i], -vt[i]);
         numerator = b[i] - product;
@@ -413,38 +417,128 @@ fn solve_column<T: BlasScalar, const REPLAY: bool>(
             c[i + 1] = exact.map_or_else(|| divide(numerator, -vt[i]), |x| -x);
         }
         if REPLAY {
-            changed |= crate::range::repair_step(
+            changed |= replay_step(
                 b[i],
-                previous,
+                (previous, previous_num, -vt[i - 2]),
                 -vt[i - 1],
                 -vt[i],
                 numerator,
                 &mut c[i + 1],
+                divide,
             );
+            carry(i + 1, numerator, -vt[i], c[i + 1]);
         }
     }
     numerator = b[n - 1];
     changed = !REPLAY;
     if changed {
         c[n - 2] = divide(numerator, vt[n - 2]);
+    } else {
+        carry(n - 2, numerator, vt[n - 2], c[n - 2]);
     }
     for i in (1..n - 2).rev().step_by(2) {
         let previous = c[i + 1];
+        let previous_num = numerator;
         let (product, exact) = previous.pivot_product(numerator, vt[i + 1], vt[i], b[i], vt[i - 1]);
         numerator = b[i] + product;
         if changed {
             c[i - 1] = exact.unwrap_or_else(|| divide(numerator, vt[i - 1]));
         }
         if REPLAY {
-            changed |= crate::range::repair_step(
+            changed |= replay_step(
                 b[i],
-                previous,
+                (previous, previous_num, vt[i + 1]),
                 vt[i],
                 vt[i - 1],
                 numerator,
                 &mut c[i - 1],
+                divide,
             );
+            carry(i - 1, numerator, vt[i - 1], c[i - 1]);
         }
+    }
+}
+
+// A quotient with both lanes below 2^-1022 and a finite divisor
+// implies |numerator lane| < 2 * 2^-1022 * 2^1024 = 8.  Scaling
+// by 2^1020 keeps such a lane at most MAX/2 and lifts quotients
+// as small as 2^-1576 into the normal range (#1515).
+const QUOTIENT_SHIFT: f64 = 0.25 / f64::MIN_POSITIVE;
+
+fn lanes_below<T: BlasScalar>(value: T, bound: f64) -> bool {
+    value
+        .scale_components()
+        .into_iter()
+        .all(|x| x.abs() < bound)
+}
+
+/// Reevaluate a tensor row entry when a rounded quotient from the
+/// previous row would be amplified by a small pivot (#1515). Supply
+/// the preceding result, its numerator and divisor, and the signed
+/// multiplier in `(rhs + previous * edge) / pivot`.
+pub fn recover_tridiagonal_quotient<T: BlasScalar>(
+    rhs: T,
+    previous: (T, T, T),
+    edge: T,
+    pivot: T,
+) -> Option<T> {
+    shifted_step(rhs, previous, edge, pivot, T::julia_div)
+}
+
+// Shift the entire next equation by an exact binary factor, keeping
+// the caller's division and multiplication order.
+#[cold]
+fn shifted_step<T: BlasScalar>(
+    rhs: T,
+    (previous, prev_num, prev_div): (T, T, T),
+    edge: T,
+    pivot: T,
+    divide: fn(T, T) -> T,
+) -> Option<T> {
+    if lanes_below(previous, f64::MIN_POSITIVE)
+        && prev_num.scale_components() != [0., 0.]
+        && lanes_below(prev_num, 8.)
+        && lanes_below(rhs, 8.)
+        // A small preceding pivot may already have recovered this
+        // value from a rounded numerator (#1467). Only retry a
+        // quotient that the preceding pivot could have shrunk.
+        && !prev_div.can_amplify()
+        && pivot.can_amplify()
+        && edge.scale_components() != [0., 0.]
+    {
+        let d = QUOTIENT_SHIFT;
+        let shifted = divide(prev_num * d, prev_div);
+        // A complex product of this quotient with a finite edge has
+        // two terms per lane of at most MAX/4 each. Adding the scaled
+        // RHS (at most MAX/2) therefore stays finite.
+        if shifted
+            .scale_components()
+            .into_iter()
+            .all(|x| x.abs() <= 0.25)
+            && shifted.scale_components() != (previous * d).scale_components()
+        {
+            let next = divide(rhs * d + shifted * edge, pivot * d);
+            return next.finite().then_some(next);
+        }
+    }
+    None
+}
+
+#[cold]
+fn replay_step<T: BlasScalar>(
+    rhs: T,
+    previous: (T, T, T),
+    edge: T,
+    pivot: T,
+    numerator: T,
+    result: &mut T,
+    divide: fn(T, T) -> T,
+) -> bool {
+    if let Some(next) = shifted_step(rhs, previous, edge, pivot, divide) {
+        *result = next;
+        true
+    } else {
+        crate::range::repair_step(rhs, previous.0, edge, pivot, numerator, result)
     }
 }
 
@@ -513,6 +607,133 @@ fn recover_sktd_column<T: BlasScalar>(vt: &[T], b: &[T], c: &mut [T]) {
         }
         numerator = b[i] + product;
     }
+}
+
+fn very_large<T: BlasScalar>(x: T) -> bool {
+    x.scale_components()
+        .into_iter()
+        .any(|x| x.abs() > f64::MIN_POSITIVE.sqrt().recip())
+}
+
+fn exceeds_one<T: BlasScalar>(x: T) -> bool {
+    x.scale_components().into_iter().any(|v| v.abs() > 1.)
+}
+
+// A subnormal quotient can also lose bits before multiplication by
+// M^T. Carry only the missing fraction of one subnormal quantum. Each
+// scaled remainder lane is bounded by 2^-54, so even a complex product
+// with MAX has finite terms and sum before undoing the shift.
+#[cold]
+fn quotient_remainder<T: BlasScalar>(num: T, d: T, q: T, divide: fn(T, T) -> T) -> Option<T> {
+    // The large pivot may occur earlier in the recurrence. At this
+    // step even a moderate divisor can shrink an already small RHS.
+    if d.can_amplify()
+        || num.scale_components() == [0., 0.]
+        || !lanes_below(num, 8.)
+        || !lanes_below(q, f64::MIN_POSITIVE)
+    {
+        return None;
+    }
+    let shift = QUOTIENT_SHIFT;
+    let rem = divide(num * shift, d) - q * shift;
+    let lanes = rem.scale_components();
+    (lanes != [0., 0.]
+        && lanes
+            .into_iter()
+            .all(|x| x.abs() <= f64::from_bits(1) * shift))
+    .then_some(rem)
+}
+
+#[cold]
+fn restore_terms<T: BlasScalar>(
+    terms: &[(usize, usize, T, T)],
+    m: &SqMat<'_, T>,
+    a: &mut SqMat<'_, T>,
+    pivots: Option<&[PivotIndex1Based]>,
+) {
+    let n = a.n();
+    for &(k, j, q, rem) in terms {
+        // Panel TRMM computes only the upper triangle, before swaps.
+        // Full TRMM runs after the column swaps and before row swaps.
+        let mut dst = j;
+        let last = if let Some(pivots) = pivots {
+            for (i, p) in pivots.iter().enumerate().take(n) {
+                let q = p.0 as usize - 1;
+                if dst == i {
+                    dst = q;
+                } else if dst == q {
+                    dst = i;
+                }
+            }
+            n
+        } else {
+            j
+        };
+        for i in k + 1..last {
+            let x = m.get(k, i);
+            if i == j || !exceeds_one(x) || !x.finite() {
+                continue;
+            }
+            if very_large(x) {
+                let change = (x * rem) * (1. / QUOTIENT_SHIFT);
+                if change.scale_components() != [0., 0.] {
+                    a.set(i, dst, a.get(i, dst) + change);
+                }
+            } else {
+                // Even a multiplier of 6 can turn a fraction of a
+                // quantum into several. If this product accounts for
+                // the entire subnormal result, form it in the lifted
+                // units and round just once. The lifted quotient is
+                // bounded by 1/4 and each multiplier lane by 2^511.
+                let old = a.get(i, dst);
+                if lanes_below(old, f64::MIN_POSITIVE)
+                    && old.scale_components() == (x * q).scale_components()
+                {
+                    let product = x * (q * QUOTIENT_SHIFT + rem);
+                    let value = product * (1. / QUOTIENT_SHIFT);
+                    if value.scale_components() != old.scale_components() {
+                        a.set(i, dst, value);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cold]
+fn replay_columns<T: BlasScalar>(
+    vt: &[T],
+    m: &SqMat<'_, T>,
+    a: &mut SqMat<'_, T>,
+    divide: fn(T, T) -> T,
+    tiny_edge: bool,
+) -> Vec<(usize, usize, T, T)> {
+    let n = a.n();
+    let mut terms = Vec::new();
+    // A large divisor can leave a column with only ordinary
+    // entries and a zero that should be amplified later.
+    let huge = vt.iter().step_by(2).copied().any(very_large);
+    for (j, (b, c)) in m
+        .as_slice()
+        .chunks_exact(n)
+        .zip(a.as_mut_slice().chunks_exact_mut(n))
+        .enumerate()
+    {
+        if tiny_edge || huge || c.iter().copied().any(crate::range::tiny_factor) {
+            solve_column::<T, true>(vt, b, c, divide, |k, num, d, q| {
+                if !huge {
+                    return;
+                }
+                let Some(rem) = quotient_remainder(num, d, q, divide) else {
+                    return;
+                };
+                if (k + 1..n).any(|i| i != j && exceeds_one(m.get(k, i))) {
+                    terms.push((k, j, q, rem));
+                }
+            });
+        }
+    }
+    terms
 }
 
 fn utu2inv_generic<T>(
@@ -597,6 +818,7 @@ fn utu2inv_generic<T>(
     // Detect a possible tiny factor after the fast solve, including
     // the AVX2 path. A rounded product can become a normal value again
     // after division, so neither finiteness nor the final range suffices.
+    let mut terms = Vec::new();
     if n >= 4 && vt.iter().step_by(2).any(|x| x.can_amplify()) {
         let tiny_edge = vt
             .iter()
@@ -615,15 +837,7 @@ fn utu2inv_generic<T>(
             } else {
                 T::pivot_quotient
             });
-            for (b, c) in m
-                .as_slice()
-                .chunks_exact(n)
-                .zip(a.as_mut_slice().chunks_exact_mut(n))
-            {
-                if tiny_edge || c.iter().copied().any(crate::range::tiny_factor) {
-                    solve_column::<T, true>(vt, b, c, divide);
-                }
-            }
+            terms = replay_columns(vt, m, a, divide, tiny_edge);
         }
     }
 
@@ -655,6 +869,9 @@ fn utu2inv_generic<T>(
         // the upper-triangular part of M^T * A by 64-column panels, then
         // restore skew-symmetry before applying the pivot permutations.
         backend::trmmt_upper_lutu::<T>(m.as_slice(), a.as_mut_slice(), n);
+        if !terms.is_empty() {
+            restore_terms(&terms, m, a, None);
+        }
         fill_lower_from_upper_skew::<T>(a.as_mut_slice(), n);
     }
 
@@ -675,6 +892,9 @@ fn utu2inv_generic<T>(
             T::fsz_trmm(m.as_slice(), a.as_mut_slice(), n_local);
         } else {
             backend::trmm_lutu::<T>(m.as_slice(), a.as_mut_slice(), n_local);
+        }
+        if !terms.is_empty() {
+            restore_terms(&terms, m, a, Some(pivots));
         }
     }
 
