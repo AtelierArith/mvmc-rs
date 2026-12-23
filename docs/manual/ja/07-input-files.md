@@ -198,8 +198,8 @@ Rust: `crates/mvmc-core/src/run.rs:1684` に記された "init → initial.def �
 | `ModPara`, `LocSpin`, `Trans`, `CoulombIntra`, `CoulombInter`, `Hund`, `Exchange`, `Gutzwiller`, `Jastrow`, `Orbital`, `OrbitalAntiParallel`, `OrbitalParallel`, `OrbitalGeneral`, `OneBodyG`, `TwoBodyG`, `TransSym` (alias `QPTrans`) | 受理 | 受理 |
 | `PairHop`, `InterAll`, `DH2` (`DoublonHolon2Site`), `DH4` (`DoublonHolon4Site`), `OptTrans`, `InOptTrans`, all `{Charge,Spin,General}RBM_*`, `In{Gutzwiller,Jastrow,Orbital,OrbitalAntiParallel,OrbitalParallel,OrbitalGeneral,DH2,DH4}` (and aliases `InDoublonHolon*`), `In{Charge,Spin,General}RBM_*` | 受理 | 受理 |
 | `TwoBodyGEx` | 検証後は使用しない | `NLanczosEstimatorMode=0` のときに測定 |
+| [`SpinJastrow`, `InSpinJastrow`](#spinjastrow) | CPU と常駐 CUDA で粒子数固定の最適化と大正準集団の直接 SR に対応 | CPU と常駐 CUDA で粒子数固定・大正準集団の両方に対応 |
 | その他の `In…` キーワード | 拒否("unsupported namelist section") | 拒否 |
-| `SpinJastrow`, `InSpinJastrow` | CPU と粒子数固定の常駐 CUDA で受理 | CPU と粒子数固定の常駐 CUDA で受理 |
 | `NBodyG` | 受理、測定なし | 通常・一般軌道で測定 |
 | `NBodyInterAll` | 通常・一般軌道でエネルギーに加算 | 同左 |
 | `BF` と `BFRange` | CPU 版の通常軌道と一般軌道で両方指定 | 同左 |
@@ -211,6 +211,24 @@ Rust: `crates/mvmc-core/src/run.rs:1684` に記された "init → initial.def �
 `TwoBodyGEx` のデータが 1 行以上ある入力を拒否します。データが 0 行の定義は受理します。
 因数分解したグリーン関数を測定するには、`NLanczosEstimatorMode=0` を指定するか、このキーを省略してください。
 CPU 版と CUDA 版はともに C mVMC 1.5.0 の `readdef.c` 1456–1462 行目の判定に従います（#1175）。
+
+### SpinJastrow
+
+[C 1.5.0 の入力例](../../../tests/fixtures/spinjastrow_820/README.md)では、
+サイト磁化 $m_i=n_{i\uparrow}-n_{i\downarrow}$ を使い、
+$\exp(\sum_{i<j} v^s_{ij} m_i m_j)$ を波動関数に掛けます（`projection.c` 94–106 行目）。
+[定義ファイル](../../../tests/fixtures/spinjastrow_820/spinjastrow.def)では `NSpinJastrowIdx` に係数の個数を指定し、
+異なるサイトの各対を両方向とも同じ添字で記入します。指数の和では各対を 1 回だけ数えます。
+軌道が複素数でも係数は実数（`ComplexType 0`）です。再開ファイルでは
+Jastrow の直後、DH2・DH4 の前に置きます。再開ファイルと `InSpinJastrow` のどちらでも虚部はゼロにします。
+
+- **粒子数固定**の場合、CPU と常駐 CUDA は、実数・複素数の通常軌道と一般軌道で最適化と PhysCal に対応します。
+  ただし、区間サンプリング用の低水準関数 [`projection_tables`](../../../crates/mvmc-core/src/sampling/projection.rs) が扱うのは Gutzwiller と Jastrow だけです。
+- **[大正準集団の計算](#大正準集団の計算-150)** では、CPU と常駐 CUDA のどちらも、
+  サンプリング、直接 SR（`NSRCG=0`）の微分、PhysCal の測定にこの因子を含めます。
+  一般軌道でも反平行軌道でも `NSPGaussLeg=1` を指定してください。
+  全スピン射影を有効にすると、係数がすべてゼロでも SpinJastrow の定義は拒否されます
+  （C 1.5.0 の `readdef.c` 1337–1356 行目）。[安定化 Lanczos](#安定化-lanczos) の第 1 段を使う PhysCal にも同じ制約があります。
 
 ### ModPara の値(`validate_supported_modpara`, `validate_sr_controls`。両方のエントリポイント)
 
@@ -270,9 +288,6 @@ BackFlow と `NLanczosMode=2` の組み合わせには未対応です。常駐 C
 
 複素一般軌道 (FSZ) と RBM の併用は Rust 独自の拡張です。C mVMC 1.5.0 ではこの組み合わせを拒否します。CPU 版 CLI は実行ごとに一度警告を出し、FSZ でも RBM の重みを計算に含めます。
 
-SpinJastrow はサイト磁化 `(n_up - n_down)` の積を使います。再開ファイルでは
-Jastrow の直後に置きます。グランドカノニカルで併用するには `NSPGaussLeg=1`
-が必要です。常駐 CUDA では粒子数固定の最適化と PhysCal で利用できます。実数・複素数の通常軌道と一般軌道に対応します。
 [CPU 制限の調査](../../reference/c-to-julia/verification/issue-577-cpu-restrictions.md)には旧契約を記録しています。
 
 ## 7.6 Standard モード(StdFace)
@@ -360,7 +375,9 @@ C プログラムとの相違(修正した不具合、issue #404)。C の StdFac
 
 ## 大正準集団の計算 (1.5.0)
 
-`NGrandCanonical=1` で偶数粒子セクターの間を移動します。`NGCInitNelec` は初期粒子数の指定で、既定値は -1 です。複素変分パラメータを使い、`NLocalSpin=0`、`NExUpdatePath=0`、`NSRCG=0`、通常のサンプリングでは `NLanczosMode=0` を指定してください。安定化 PhysCal は後述します。一般軌道は `2Sz=-1` と `NSPGaussLeg=1`、反平行軌道は `2Sz=0` に対応します。BackFlow、RBM、OptTrans、InUpdateWeight は併用できません。通常の GC は CPU と [CUDA](../../design/gpu-grand-canonical.md) の両方で `reweight 1` に対応します。GC の Lanczos では `reweight 0` が必要です。
+`NGrandCanonical=1` で偶数粒子セクターの間を移動します。`NGCInitNelec` は初期粒子数の指定で、既定値は -1 です。複素数モードを使い、通常のサンプリングでは `NLocalSpin=0`、`NExUpdatePath=0`、`NSRCG=0`、`NLanczosMode=0` を指定してください。一般軌道では `2Sz=-1` と `NSPGaussLeg=1` が必要です。反平行軌道では `2Sz=0` とし、$S_z$ を保存するハミルトニアンを使います。[SpinJastrow](#spinjastrow) を併用する場合は反平行軌道でも `NSPGaussLeg=1` が必要です。BackFlow、RBM、OptTrans、InUpdateWeight は併用できません。
+
+通常の GC は CPU と [常駐 CUDA](../../design/gpu-grand-canonical.md) の両方で `reweight 1` に対応します。CUDA で通常の GC 最適化と PhysCal を行う場合は `NSplitSize=1` または `2` を指定します。GPU を 2 台使う場合は計算能力（Compute Capability）をそろえてください。
 
 `AnomalousG` の行は `type i s j t` です。1 は指定順の対生成、0 は対消滅です。`AnomalousTerm` には係数の実部と虚部を続けます。入力例は [反平行軌道](../../../tests/fixtures/gc_811/ap/namelist.def) を参照してください。
 
@@ -376,8 +393,9 @@ C プログラムとの相違(修正した不具合、issue #404)。C の StdFac
 両演算子は空でない実エルミート演算子とし、スピンを保存してください。
 他の相互作用ファイルとグリーン関数は指定できません。
 
-粒子数可変の PhysCal でも、スピン保存の移動項と対角項だけを使う場合は
-安定化第 1 段を選べます。グリーン関数と異常項は指定できません。
+[大正準集団の安定化 PhysCal](../../design/gpu-gc-stabilized.md) は第 1 段（`NLanczosStep=1`）だけに対応し、
+`reweight 0` が必要です。ハミルトニアンは対角項とスピンを保存するエルミートな移動項だけにします。
+グリーン関数、異常項、`Twist`、独立演算子は指定できません。
 粒子数統計は `zvo_gc_pl_number_001.dat` に出力します。
 最終系列で数値的に曖昧な遷移を高精度で判定するには
 `--features gc-refinement` を付けてビルドします。

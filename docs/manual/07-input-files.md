@@ -224,8 +224,8 @@ initialization or output; a rejected input exits with `error: ...` and non-zero 
 | `ModPara`, `LocSpin`, `Trans`, `CoulombIntra`, `CoulombInter`, `Hund`, `Exchange`, `Gutzwiller`, `Jastrow`, `Orbital`, `OrbitalAntiParallel`, `OrbitalParallel`, `OrbitalGeneral`, `OneBodyG`, `TwoBodyG`, `TransSym` (alias `QPTrans`) | accepted | accepted |
 | `PairHop`, `InterAll`, `DH2` (`DoublonHolon2Site`), `DH4` (`DoublonHolon4Site`), `OptTrans`, `InOptTrans`, all `{Charge,Spin,General}RBM_*`, `In{Gutzwiller,Jastrow,Orbital,OrbitalAntiParallel,OrbitalParallel,OrbitalGeneral,DH2,DH4}` (and aliases `InDoublonHolon*`), `In{Charge,Spin,General}RBM_*` | accepted | accepted |
 | `TwoBodyGEx` | ignored after validation | measured with `NLanczosEstimatorMode=0` |
+| [`SpinJastrow`, `InSpinJastrow`](#spinjastrow) | CPU and resident CUDA, fixed number or grand-canonical dense SR | CPU and resident CUDA, fixed number or grand canonical |
 | any other `In…` keyword | rejected ("unsupported namelist section") | rejected |
-| `SpinJastrow`, `InSpinJastrow` | CPU and fixed-number resident CUDA | CPU and fixed-number resident CUDA |
 | `NBodyG` | parsed without measurement | measured for normal and general orbitals |
 | `NBodyInterAll` | contributes to energy for normal and general orbitals | same |
 | `BF` and `BFRange` | supply both for normal and general orbitals on CPU | same |
@@ -238,6 +238,30 @@ With `NLanczosEstimatorMode=1`, both optimization and PhysCal reject a nonempty
 of rows, so an empty definition is allowed. To measure factored Green functions,
 set `NLanczosEstimatorMode=0` or omit that key. This follows C mVMC 1.5.0
 `readdef.c` lines 1456–1462 and applies on both CPU and CUDA (#1175).
+
+### SpinJastrow
+
+The [C 1.5.0 examples](../../tests/fixtures/spinjastrow_820/README.md) use
+$\exp(\sum_{i<j} v^s_{ij} m_i m_j)$ with $m_i=n_{i\uparrow}-n_{i\downarrow}$
+(`projection.c` lines 94–106).
+In the [definition file](../../tests/fixtures/spinjastrow_820/spinjastrow.def),
+set `NSpinJastrowIdx` to the number of coefficients and give both directions
+of each distinct site pair the same index. The exponent
+counts each pair once. Use real coefficients (`ComplexType 0`) even for
+complex orbitals. In the restart record, place the block after Jastrow and
+before DH2/DH4. Set the imaginary parts to zero there and in `InSpinJastrow`.
+
+- **Fixed particle number.** CPU and resident CUDA support optimization and
+  PhysCal for real and complex normal and general orbitals. The separate
+  low-level [`projection_tables`](../../crates/mvmc-core/src/sampling/projection.rs) helper for interval sampling accepts only
+  Gutzwiller and Jastrow.
+- **[Grand-canonical sampling](#grand-canonical-sampling-150).** CPU and
+  resident CUDA include the factor in sampling, dense SR derivatives
+  (`NSRCG=0`) and PhysCal measurements. Use `NSPGaussLeg=1` for both
+  general and anti-parallel pairing. Total-spin projection rejects a
+  SpinJastrow block even if all its coefficients are zero (C 1.5.0
+  `readdef.c` lines 1337–1356). The same restriction applies to
+  [first-step stabilized PhysCal](#stabilized-lanczos).
 
 ### ModPara values (`validate_supported_modpara`, `validate_sr_controls`; both entry points)
 
@@ -298,9 +322,6 @@ ordinary BackFlow optimization and PhysCal under the
 
 Complex general orbitals (FSZ) with RBM are a Rust extension. C mVMC 1.5.0 rejects this combination. The CPU CLI warns once per run and includes the RBM weight even in FSZ mode.
 
-SpinJastrow uses the product of site magnetizations `(n_up - n_down)`.
-Its restart block follows Jastrow. Grand-canonical inputs with SpinJastrow
-require `NSPGaussLeg=1`. Resident CUDA supports the block in fixed-number Opt and PhysCal for real and complex normal and general orbitals.
 The [CPU restriction audit](../reference/c-to-julia/verification/issue-577-cpu-restrictions.md) records the older input contract.
 
 ## 7.6 Standard mode (StdFace)
@@ -395,7 +416,9 @@ copy of the C source with `c_toolbox/stdface/3d_defects.patch` applied (`tests/f
 
 ## Grand-canonical sampling (1.5.0)
 
-Set `NGrandCanonical=1` to sample even particle sectors. `NGCInitNelec` selects the initial count and defaults to -1. Use complex variational parameters, `NLocalSpin=0`, `NExUpdatePath=0`, `NSRCG=0` and `NLanczosMode=0` for ordinary sampling. For stabilized PhysCal see below. General pairing requires `2Sz=-1` and `NSPGaussLeg=1`. Anti-parallel pairing requires `2Sz=0`. BackFlow, RBM, OptTrans and InUpdateWeight are excluded. Ordinary GC supports `reweight 1` on CPU and [CUDA](../design/gpu-grand-canonical.md). GC Lanczos requires `reweight 0`.
+Set `NGrandCanonical=1` to sample even particle sectors. `NGCInitNelec` selects the initial count and defaults to -1. Use complex variational mode, `NLocalSpin=0`, `NExUpdatePath=0`, `NSRCG=0` and `NLanczosMode=0` for ordinary sampling. General pairing requires `2Sz=-1` and `NSPGaussLeg=1`. Anti-parallel pairing requires `2Sz=0` and a Hamiltonian that conserves $S_z$. With [SpinJastrow](#spinjastrow), it also requires `NSPGaussLeg=1`. BackFlow, RBM, OptTrans and InUpdateWeight are excluded.
+
+Ordinary GC supports `reweight 1` on CPU and [resident CUDA](../design/gpu-grand-canonical.md). For ordinary CUDA optimization and PhysCal, use `NSplitSize=1` or `2`. Two GPUs must have the same compute capability.
 
 Each `AnomalousG` row has the form `type i s j t`. Type 1 creates a pair in the specified order and type 0 annihilates it. Append the real and imaginary coupling components for `AnomalousTerm`. See the [anti-parallel example](../../tests/fixtures/gc_811/ap/namelist.def).
 
@@ -411,7 +434,9 @@ as `Trans` and `InterAll` to generate the basis using a separate operator.
 Both operators must be nonempty, Hermitian, real and spin conserving.
 Omit native couplings and Green functions.
 
-Grand-canonical PhysCal also accepts this first step with spin-conserving
-transfers and diagonal terms. Omit Green functions and anomalous terms.
+For [grand-canonical stabilized PhysCal](../design/gpu-gc-stabilized.md),
+use only the first step (`NLanczosStep=1`) and `reweight 0`. Use diagonal
+terms and Hermitian spin-conserving transfers. Omit Green functions,
+anomalous terms, `Twist` and independent operators.
 Number statistics are in `zvo_gc_pl_number_001.dat`. Build with
 `--features gc-refinement` to refine ambiguous final proposals.
