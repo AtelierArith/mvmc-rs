@@ -104,6 +104,54 @@ CUDA_VISIBLE_DEVICES=0 cargo nextest run --locked --lib --run-ignored only \
   -E 'test(resident_tenferro_products_preserve_opt_results_and_device_status) | test(general_gc_physcal_matches_c_outputs)'
 ```
 
+### Interval integer transfers on CUDA (#1482)
+
+The [interval sampler](../../gpu/mvmc-gpu-cuda/src/interval.rs) uses
+the same tenferro session APIs for complete i32 and FP64 tensors.
+Electron sites, occupancy, supplied projection maps and resident validity,
+local spin, doublon-holon and RBM index tables each fill their allocation.
+`Session::upload_bytes` returns temporary scratch and `upload_pending`
+submits work outside the raw scope. The [adapter](../../gpu/tenferro-ext/src/raw_exec.rs)
+uses `alloc_output_uninit`, retains the host data for the stream copy and
+calls `assume_init` after successful submission. Omitted maps, counters and
+partially written scratch start zeroed at their full sizes. The i32 helpers
+reject stream capture before allocating or copying.
+
+For owned results, `Session::download_tensor` checks the allocation domain
+and `into_host_vec` returns the compact host vector. A host-driven round
+reads progress, rebuild flags and acceptance counts in order, with three
+copy waits and one scope wait. A snapshot reads sites, Pfaffians, window
+counts and log amplitudes with four copy waits and one scope wait. The
+resident snapshot and acceptance queries first read a status word into
+stack storage in a separate scope.
+
+Repair copies the selected walker list into an existing buffer. It uses
+the typed read for a full batch and reads only the status prefix for a
+smaller batch. With one walker, the electron and snapshot requests cover
+whole tensors. A single column of a larger ensemble, in-place updates and
+the stack status word retain their pointer copies. The u32 tape, padded
+bytes and empty sentinels remain outside i32 export even when word-aligned.
+
+Run the following checks from `gpu/mvmc-gpu-cuda` on each device. The
+paired transfer test compares 1, 64 and 8192 signed elements, alternating
+the order of 16 raw and 16 typed round trips for 12 warm pairs. Each trip
+requires one upload, one download and two waits. The tests also check
+pinned staging reuse, preparation time, input validation, a fixed Julia GPU
+tape and identical host-driven and resident acceptance counts.
+
+```sh
+for gpu in 0 1
+do
+    CUDA_VISIBLE_DEVICES=$gpu cargo nextest run --locked --all-features \
+      --run-ignored only --test-threads 1 --retries 0 --success-output immediate \
+      -E 'test(full_i32_interval_transfer_traffic_and_latency) |
+          test(interval_preparation_traffic_and_latency) |
+          test(interval_shared_tape_matches_julia_gpu) |
+          test(resident_schedule_matches_host_control_for_mixed_walkers_and_full_filling) |
+          test(full_i32_transfers_check_storage_lengths_and_scope_ownership)'
+done
+```
+
 ### Nodal Lanczos and N-body Green functions (#1427)
 
 The CPU child matrix uses two nonconjugating tenferro `dot_general`

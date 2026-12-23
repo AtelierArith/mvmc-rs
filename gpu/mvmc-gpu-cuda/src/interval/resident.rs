@@ -289,20 +289,16 @@ impl ResidentInterval {
         let complex = sampler.complex;
         with_raw_exec(backend, "mvmc.resident.prepare", |exec| {
             let rng = DeviceRng::new(exec, seed)?;
-            let error = exec.alloc_bytes(4)?;
-            let total_accepts = exec.alloc_bytes(geom.walkers * 4)?;
+            let error = exec.alloc_i32(1)?;
+            let total_accepts = exec.alloc_i32(geom.walkers)?;
             // Setup tables are validated (or later initialized) as all valid.
-            let valid = exec.alloc_bytes(geom.walkers * geom.nqp * 4)?;
-            // SAFETY: newly allocated buffers have exactly these sizes.
-            unsafe {
-                exec.upload(exec.ptr(&valid)?, &vec![1i32; geom.walkers * geom.nqp])?;
-            }
+            let valid = exec.upload_i32(&vec![1; geom.walkers * geom.nqp])?;
             Ok(Self {
                 sampler,
                 rng,
                 error,
                 total_accepts,
-                fallback: exec.alloc_bytes(geom.walkers * 4)?,
+                fallback: exec.alloc_i32(geom.walkers)?,
                 // n>=128 uses four queued (u,v) pairs plus two dots per pair
                 // and one ratio. This is smaller than the validated inverse.
                 // The complex sampler (#678) uses immediate updates only.
@@ -373,10 +369,7 @@ impl ResidentInterval {
         self.localspins = if localspins.contains(&1) {
             Some(
                 with_raw_exec(backend, "mvmc.resident.localspins", |exec| {
-                    let b = exec.alloc_bytes(localspins.len() * 4)?;
-                    // SAFETY: allocated with exactly the mask size.
-                    unsafe { exec.upload(exec.ptr(&b)?, localspins)? };
-                    Ok(b)
+                    exec.upload_i32(localspins)
                 })
                 .map_err(|e| e.to_string())?,
             )
@@ -441,13 +434,8 @@ impl ResidentInterval {
             None
         } else {
             Some(
-                with_raw_exec(backend, "mvmc.resident.dh", |exec| {
-                    let b = exec.alloc_bytes(tables.len() * 4)?;
-                    // SAFETY: allocated with exactly the table size.
-                    unsafe { exec.upload(exec.ptr(&b)?, tables)? };
-                    Ok(b)
-                })
-                .map_err(|e| e.to_string())?,
+                with_raw_exec(backend, "mvmc.resident.dh", |exec| exec.upload_i32(tables))
+                    .map_err(|e| e.to_string())?,
             )
         };
         Ok(())
@@ -476,12 +464,10 @@ impl ResidentInterval {
             .ok_or("invalid resident RBM tables: hidden-field size overflows")?;
         self.rbm = Some(
             with_raw_exec(backend, "mvmc.resident.rbm", |exec| {
-                let t = exec.alloc_bytes(tables.len() * 4)?;
+                let tables = exec.upload_i32(tables)?;
                 let theta = exec.alloc_f64(fields)?;
-                // SAFETY: the buffer holds all the validated host table entries.
-                unsafe { exec.upload(exec.ptr(&t)?, tables)? };
                 Ok(ResidentRbm {
-                    tables: t,
+                    tables,
                     weights: exec.upload_f64(weights)?,
                     theta,
                     nneuron,
@@ -1087,7 +1073,7 @@ impl ResidentInterval {
     ) -> Result<Option<ResidentFailure>, String> {
         let mut error = [0i32];
         with_raw_exec(backend, "mvmc.resident.status", |exec| {
-            // SAFETY: one i32 status word.
+            // SAFETY: one i32 status word into caller-owned stack storage.
             unsafe { exec.download(&mut error, exec.ptr(&self.error)?) }
         })
         .map_err(|e| e.to_string())?;
@@ -1114,13 +1100,10 @@ impl ResidentInterval {
     /// Download acceptance counts of the most recent call, for parity/diagnostics.
     pub fn accepted<B: Engine + ?Sized>(&mut self, backend: &mut B) -> Result<Vec<i32>, String> {
         self.check_status(backend)?;
-        let mut out = vec![0i32; self.sampler.geom.walkers];
         with_raw_exec(backend, "mvmc.resident.accepted", |exec| {
-            // SAFETY: one i32 per walker.
-            unsafe { exec.download(&mut out, exec.ptr(&self.total_accepts)?) }
+            exec.download_i32(&self.total_accepts, self.sampler.geom.walkers)
         })
-        .map_err(|e| e.to_string())?;
-        Ok(out)
+        .map_err(|e| e.to_string())
     }
 }
 

@@ -50,7 +50,7 @@ separately.
   original tenferro error. A refused allocation retains
   `ErrorKind::OutOfMemory`, `requested_bytes()` and the CUDA cause. The
   `resident_interval` test `refused_resident_allocations_preserve_tenferro_errors`
-  exercises all four allocation entry points and reuses the engine after failure.
+  exercises vector, shaped and byte allocations and reuses the engine after failure.
   Pinned host allocations in `DeviceExchange` also report their requested size
   on memory exhaustion. The driver remains available as the error source.
   Context acquisition and cuBLAS, cuSOLVER and cuRAND calls keep their
@@ -78,30 +78,34 @@ separately.
   Neither API writes directly to a range of an existing tensor in the
   active session. Two-rank exchange keeps its event-ordered pinned copies
   because the peer can still be filling their source when they are queued.
-* `RawExec::upload_f64` uses tenferro's `alloc_output_uninit` for a
-  complete FP64 transfer and calls `assume_init` only after the copy is
-  enqueued on the owning stream. Empty inputs retain the zero-filled
-  sentinel. Both paths reject graph capture before allocating. A captured
+* `RawExec::upload_f64` and `RawExec::upload_i32` use tenferro's
+  `alloc_output_uninit` for a complete vector and call `assume_init` only
+  after the copy is enqueued on the owning stream. Empty inputs retain the
+  zero-filled sentinel. Both paths reject graph capture before allocating. A captured
   zero fill alone cannot initialize a sentinel for use outside the graph.
-  Use `alloc_f64` for partial writes and scratch.
+  Use `alloc_f64` or `alloc_i32` for partial writes and scratch.
   The CUDA test `raw_upload_retains_distinct_fp64_sources_across_waiting_scopes`
   checks immediate source reuse, early errors, source destruction and
   readback after clearing the cache.
-* `RawExec::download_f64` checks the FP64 backing and logical length before
+* `RawExec::download_f64` and `RawExec::download_i32` check the backing
+  type, allocation layout, element count and logical length before
   calling tenferro's `Session::download_tensor` for a complete result.
-  Like uploads, it rejects graph capture before allocating staging memory.
+  They reject graph capture before allocating staging memory.
   One successful copy accounts for one download and one stream wait.
   The wait also releases completed uploads and clears pending kernel work.
-  The caller takes ownership of the column-major vector. Partial ranges,
-  empty sentinels, other types and existing output slices use `download`.
-  See the [paired comparison](../../docs/design/tenferro-015.md#complete-fp64-results-on-cuda-1469)
-  for the staging and synchronization checks.
+  The caller takes ownership of the column-major vector. Partial ranges
+  and existing output slices use `download`. Empty sentinels need no copy.
+  See the [FP64](../../docs/design/tenferro-015.md#complete-fp64-results-on-cuda-1469)
+  and [interval integer](../../docs/design/tenferro-015.md#interval-integer-transfers-on-cuda-1482)
+  comparisons for the staging and synchronization checks.
 * SR contractions use tenferro via `dot_general_f64_into`. The FP64 cuBLAS
   fallback handles unsupported or unavailable contraction backends. A foreign
   CUDA allocation is a runtime error, even for an empty output. The helper
   checks that case with tenferro's allocation domain before dispatch (#1472).
 * `DeviceBuffer` stores a tenferro `Tensor` and a logical byte length for the
   raw kernel ABI. Opaque bytes and cuRAND UInt32 words use aligned i32 backing.
+  A separate byte layout keeps even word-aligned raw payloads out of
+  `download_i32` because they can contain uninitialized padding.
   `RawExec::ptr` borrows the typed storage for validation in the current session.
   Only an explicit FP64 shape can be a contraction operand. Passing the owned
   tensor as the destination lets CUDA write the product directly into it.

@@ -2,8 +2,8 @@
 //!
 //! Drives the Rust `k_interval_hop` kernel through
 //! [`tenferro_ext::raw_exec`]. One `with_raw_exec` scope resolves and launches
-//! the kernel on tenferro's captured stream against resident [`DeviceBuffer`]s, so a whole
-//! interval round runs on the device with a single host synchronization.
+//! the kernel on tenferro's captured stream against resident [`DeviceBuffer`]s.
+//! The host-driven round reads three per-walker vectors and waits at scope exit.
 //!
 //! One CUDA block per walker. Each walker advances from its own `hop_off[w]` until it reaches
 //! `total_hops` or its accepted-move window passes `nsite`; the host then batches every walker
@@ -252,13 +252,8 @@ impl IntervalSampler {
             let hop = layout
                 .hop
                 .for_device(geom, |name| module.function(name)?.attributes())?;
-            let ele = exec.alloc_bytes(w * slots.ele * 4)?;
-            let occ = exec.alloc_bytes(w * slots.occ * 4)?;
-            // SAFETY: validate_host checked the electron and occupancy extents.
-            unsafe {
-                exec.upload(exec.ptr(&ele)?, host.ele)?;
-                exec.upload(exec.ptr(&occ)?, &occ_host)?;
-            }
+            let ele = exec.upload_i32(host.ele)?;
+            let occ = exec.upload_i32(&occ_host)?;
             // Every supplied table fills its entire tensor. upload_f64 owns
             // the source through completion, including the temporary logs.
             let (inv, pf, logip) = if source.supplied() {
@@ -281,7 +276,7 @@ impl IntervalSampler {
                     exec.alloc_f64(w)?,
                 )
             };
-            let aw = exec.alloc_bytes(w * 4)?;
+            let aw = exec.alloc_i32(w)?;
             // Empty BackFlow Slater and projection inputs keep a full
             // logical FP64 sentinel, including its zero initialization.
             let upload_or_sentinel = |values: &[f64]| {
@@ -293,25 +288,30 @@ impl IntervalSampler {
             };
             let slater = upload_or_sentinel(host.slater)?;
             let weights = exec.upload_f64(host.weights)?;
-            let gutz = exec.alloc_bytes(geom.nsite * 4)?;
-            let jast = exec.alloc_bytes(layout.jast * 4)?;
-            // SAFETY: validate_host checked both projection maps.
-            unsafe {
-                exec.upload(exec.ptr(&gutz)?, host.gutz)?;
-                exec.upload(exec.ptr(&jast)?, host.jast)?;
-            }
+            // validate_host guarantees complete maps when supplied. An omitted
+            // map keeps its entire zero-filled site or site-pair allocation.
+            let projection_map = |values: &[i32], len| {
+                if values.is_empty() {
+                    exec.alloc_i32(len)
+                } else {
+                    exec.upload_i32(values)
+                }
+            };
+            let gutz = projection_map(host.gutz, geom.nsite)?;
+            let jast = projection_map(host.jast, layout.jast)?;
             let params = upload_or_sentinel(host.params)?;
+            // Unsigned RNG words and the one-byte empty tape are opaque.
             let tape = exec.alloc_bytes((layout.tape_words * 4).max(1))?;
-            let hop_off = exec.alloc_bytes(w * 4)?;
-            let hops_done = exec.alloc_bytes(w * 4)?;
-            let rebuild = exec.alloc_bytes(w * 4)?;
-            let accepts = exec.alloc_bytes(w * 4)?;
-            let rec_walker = exec.alloc_bytes(w * 4)?;
+            let hop_off = exec.alloc_i32(w)?;
+            let hops_done = exec.alloc_i32(w)?;
+            let rebuild = exec.alloc_i32(w)?;
+            let accepts = exec.alloc_i32(w)?;
+            let rec_walker = exec.alloc_i32(w)?;
             let plane_buf = exec.alloc_f64(inv_len)?;
             let pfinv_w = exec.alloc_f64(inv_len)?;
             let pfinv_out = exec.alloc_f64(inv_len)?;
             let pfinv_pf = exec.alloc_f64(pf_len)?;
-            let pfinv_st = exec.alloc_bytes(layout.planes * 4)?;
+            let pfinv_st = exec.alloc_i32(layout.planes)?;
             Ok(Self {
                 geom,
                 slots,
@@ -408,7 +408,7 @@ impl IntervalSampler {
     }
 
     /// Advance every walker until it reaches `total_hops` or requests a rebuild. Returns the
-    /// per-walker `(hops_done, rebuild)`.
+    /// per-walker `(hops_done, rebuild, accepts)`.
     pub fn run<B: Engine + ?Sized>(&self, backend: &mut B) -> Result<Vec<(i32, i32, i32)>, String> {
         let g = self.geom;
         with_raw_exec(backend, "mvmc.interval.run", |exec| {
@@ -454,15 +454,9 @@ impl IntervalSampler {
                     &args,
                 )?;
             }
-            let mut hd = vec![0i32; g.walkers];
-            let mut rb = vec![0i32; g.walkers];
-            let mut ac = vec![0i32; g.walkers];
-            // SAFETY: the buffers hold `walkers` i32 each.
-            unsafe {
-                exec.download(&mut hd, exec.ptr(&self.hops_done)?)?;
-                exec.download(&mut rb, exec.ptr(&self.rebuild)?)?;
-                exec.download(&mut ac, exec.ptr(&self.accepts)?)?;
-            }
+            let hd = exec.download_i32(&self.hops_done, g.walkers)?;
+            let rb = exec.download_i32(&self.rebuild, g.walkers)?;
+            let ac = exec.download_i32(&self.accepts, g.walkers)?;
             Ok(hd
                 .into_iter()
                 .zip(rb)
@@ -511,7 +505,8 @@ impl IntervalSampler {
             let module = crate::load_module(exec, INTERVAL_KERNELS)?;
             let i = |v: usize| Arg::I(v as i32);
             let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
-            // SAFETY: `rec_walker` holds `items` i32.
+            // SAFETY: update the selected prefix of the existing walker list.
+            // rebuild_indices checked that items fits its full capacity.
             unsafe { exec.upload(exec.ptr(&self.rec_walker)?, &rec)? };
             let assemble = module.function("interval_assemble")?;
             // SAFETY: all planes reference resident `ele`/`slater`, `planes` scratch is sized
@@ -553,13 +548,15 @@ impl IntervalSampler {
                     ],
                 )?;
             }
-            let mut statuses = vec![0i32; planes];
-            // Session::download_tensor would read the full walker capacity.
-            // SAFETY: pfinv_st holds all walkers. download waits for this
-            // batch's status prefix before we decide whether to commit.
-            unsafe {
-                exec.download(&mut statuses, exec.ptr(&self.pfinv_st)?)?;
-            }
+            let statuses = if items == g.walkers {
+                exec.download_i32(&self.pfinv_st, planes)?
+            } else {
+                // SAFETY: only the selected walkers' status prefix was written.
+                // A tensor download would also read the unused capacity.
+                let mut prefix = vec![0i32; planes];
+                unsafe { exec.download(&mut prefix, exec.ptr(&self.pfinv_st)?)? };
+                prefix
+            };
             if statuses.iter().any(|&info| info != 0) {
                 if std::env::var_os("MVMC_INTERVAL_TIMING").is_some() {
                     eprintln!(
@@ -610,15 +607,17 @@ impl IntervalSampler {
         w: usize,
     ) -> Result<Vec<i32>, String> {
         let offset = self.slots.offsets(w)?;
-        let mut out = vec![0i32; self.slots.ele];
         with_raw_exec(backend, "mvmc.interval.ele", |exec| {
+            if self.geom.walkers == 1 {
+                return exec.download_i32(&self.ele, self.slots.ele);
+            }
+            let mut out = vec![0i32; self.slots.ele];
             let ptr = exec.ptr(&self.ele)?;
-            // SAFETY: `ele` holds `walkers * n` i32.
+            // SAFETY: only this walker's column of the group is requested.
             unsafe { exec.download(&mut out, ptr + offset.ele)? };
-            Ok(())
+            Ok(out)
         })
-        .map_err(|e| e.to_string())?;
-        Ok(out)
+        .map_err(|e| e.to_string())
     }
 
     /// Download walker `w`'s Pfaffians.
@@ -681,14 +680,10 @@ impl IntervalSampler {
     ) -> Result<IntervalResults, String> {
         let walkers = self.geom.walkers;
         with_raw_exec(backend, "mvmc.interval.download_all", |exec| {
-            let mut ele = vec![0; walkers * self.slots.ele];
-            let mut aw = vec![0; walkers];
-            // SAFETY: one complete i32 electron column per walker.
-            unsafe { exec.download(&mut ele, exec.ptr(&self.ele)?)? };
+            let ele = exec.download_i32(&self.ele, walkers * self.slots.ele)?;
             // The slot width includes both lanes for complex Pfaffians.
             let pf = exec.download_f64(&self.pf, walkers * self.slots.pf)?;
-            // SAFETY: one i32 accepted-move count per walker.
-            unsafe { exec.download(&mut aw, exec.ptr(&self.aw)?)? };
+            let aw = exec.download_i32(&self.aw, walkers)?;
             let logip = exec.download_f64(&self.logip, walkers)?;
             Ok(IntervalResults { ele, pf, aw, logip })
         })
@@ -703,10 +698,14 @@ impl IntervalSampler {
         w: usize,
     ) -> Result<(Vec<i32>, Vec<f64>, i32, f64), String> {
         let offset = self.slots.offsets(w)?;
+        if self.geom.walkers == 1 {
+            let result = self.download_all(backend)?;
+            return Ok((result.ele, result.pf, result.aw[0], result.logip[0]));
+        }
         let mut ele = vec![0i32; self.slots.ele];
         let mut pf = vec![0f64; self.slots.pf];
-        let mut aw = vec![0i32; 1];
-        let mut logip = vec![0f64; 1];
+        let mut aw = [0i32; 1];
+        let mut logip = [0f64; 1];
         with_raw_exec(backend, "mvmc.interval.download_walker", |exec| {
             // SAFETY: offsets index one walker slot of each resident buffer.
             unsafe {
@@ -740,16 +739,14 @@ mod tests {
         let mut actual = [0f64; 8];
         with_raw_exec(&mut backend, "interval.assemble.layout", |exec| {
             let module = crate::load_module(exec, INTERVAL_KERNELS)?;
-            let walker = exec.alloc_bytes(4)?;
-            let ele = exec.alloc_bytes(8)?;
+            let walker = exec.upload_i32(&[0])?;
+            let ele = exec.upload_i32(&[1, 0])?;
             let planes = exec.alloc_f64(8)?;
             let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
             // SAFETY: one walker, two electrons on spin-sites 1 and 2,
             // two 4x4 Slater planes, and two 2x2 result planes.
             unsafe {
                 let slater = exec.upload_f64(&table)?;
-                exec.upload(exec.ptr(&walker)?, &[0i32])?;
-                exec.upload(exec.ptr(&ele)?, &[1i32, 0])?;
                 exec.launch(
                     module.function("interval_assemble")?,
                     (2, 1, 1),

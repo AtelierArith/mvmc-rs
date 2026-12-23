@@ -165,6 +165,7 @@ fn refused_resident_allocations_preserve_tenferro_errors() {
     for result in [
         with_kernel_exec(&mut engine, "refuse.f32", |exec| exec.alloc(bytes / 4)),
         with_kernel_exec(&mut engine, "refuse.f64", |exec| exec.alloc_f64(bytes / 8)),
+        with_kernel_exec(&mut engine, "refuse.i32", |exec| exec.alloc_i32(bytes / 4)),
         with_kernel_exec(&mut engine, "refuse.tensor", |exec| {
             exec.alloc_f64_tensor(&[2, bytes / 16])
         }),
@@ -201,11 +202,13 @@ fn full_f64_upload_rejects_graph_capture_before_allocating() {
     };
 
     let mut engine = backend();
-    let input =
-        with_kernel_exec(&mut engine, "prepare.capture.f64", |exec| exec.alloc_f64(1)).unwrap();
+    let (input, counts) = with_kernel_exec(&mut engine, "prepare.capture", |exec| {
+        Ok((exec.alloc_f64(1)?, exec.alloc_i32(1)?))
+    })
+    .unwrap();
     let before = engine.runtime().stats().unwrap().retirement;
     let pinned = engine.runtime().pinned_staging_allocations();
-    let errors = with_kernel_exec(&mut engine, "transfer.capture.f64", |exec| {
+    let errors = with_kernel_exec(&mut engine, "transfer.capture", |exec| {
         let stream = exec.stream_handle() as _;
         let counters = raw_exec_counters();
         // SAFETY: capture is confined to this thread and scope. Drop even an
@@ -219,8 +222,23 @@ fn full_f64_upload_rejects_graph_capture_before_allocating() {
             let uploads = [&[][..], &[1.0][..]]
                 .map(|values| exec.upload_f64(values).err().map(|error| error.kind()));
             let download = exec.download_f64(&input, 1).err().map(|error| error.kind());
+            let integer_uploads = [&[][..], &[1][..]]
+                .map(|values| exec.upload_i32(values).err().map(|error| error.kind()));
+            let allocate = exec.alloc_i32(1).err().map(|error| error.kind());
+            let read = exec
+                .download_i32(&counts, 1)
+                .err()
+                .map(|error| error.kind());
             graph::destroy(stream::end_capture(stream).unwrap()).unwrap();
-            [uploads[0], uploads[1], download]
+            [
+                uploads[0],
+                uploads[1],
+                download,
+                integer_uploads[0],
+                integer_uploads[1],
+                allocate,
+                read,
+            ]
         };
         assert_eq!(raw_exec_counters(), counters);
         Ok(errors)
@@ -234,7 +252,7 @@ fn full_f64_upload_rejects_graph_capture_before_allocating() {
     let zero_fills = after.zero_fills - before.zero_fills;
     assert_eq!(
         (errors, allocations, zero_fills),
-        ([Some(ErrorKind::Unsupported); 3], 0, 0)
+        ([Some(ErrorKind::Unsupported); 7], 0, 0)
     );
 }
 
@@ -527,6 +545,72 @@ fn full_f64_download_checks_ranges_and_stream_completion() {
             download_calls: 2,
             download_bytes: 48,
             synchronizations: 3, // one per read and the final scope wait
+        }
+    );
+}
+
+#[test]
+#[ignore = "requires CUDA for typed integer transfers across two allocation domains"]
+fn full_i32_transfers_check_storage_lengths_and_scope_ownership() {
+    use tenferro_tensor::ValidationKind;
+
+    let mut owner = backend();
+    let mut foreign = backend();
+    let values = [i32::MIN, -2, -1, i32::MAX];
+    let before = raw_exec_counters();
+    let input = with_kernel_exec(&mut owner, "integer.write", |exec| {
+        let mut host = values;
+        let input = exec.upload_i32(&host)?;
+        host.fill(0);
+        let sentinel = exec.upload_i32(&[])?;
+        assert!(sentinel.is_empty());
+        assert_ne!(exec.ptr(&sentinel)?, 0);
+        let bytes = exec.alloc_bytes(16)?;
+        let padded = exec.alloc_bytes(15)?;
+        let floats = exec.alloc(4)?;
+        let initial = raw_exec_counters();
+        for (buffer, len) in [
+            (&input, 0),
+            (&input, 3),
+            (&input, 5),
+            (&input, usize::MAX),
+            (&sentinel, 0),
+            (&sentinel, 1),
+            (&bytes, 4),
+            (&padded, 4),
+            (&floats, 4),
+        ] {
+            assert_eq!(
+                exec.download_i32(buffer, len).unwrap_err().kind(),
+                ErrorKind::Validation(ValidationKind::InvalidArgument)
+            );
+        }
+        assert_eq!(raw_exec_counters(), initial);
+        Ok(input)
+    })
+    .unwrap();
+    with_kernel_exec(&mut foreign, "integer.foreign", |exec| {
+        assert_eq!(
+            exec.download_i32(&input, 4).unwrap_err().kind(),
+            ErrorKind::RuntimeState
+        );
+        Ok(())
+    })
+    .unwrap();
+    let restored = with_kernel_exec(&mut owner, "integer.read", |exec| {
+        exec.download_i32(&input, values.len())
+    })
+    .unwrap();
+    assert_eq!(restored, values);
+    assert_eq!(
+        raw_exec_counters() - before,
+        RawExecCounters {
+            scopes: 3,
+            upload_calls: 1,
+            upload_bytes: 16,
+            download_calls: 1,
+            download_bytes: 16,
+            synchronizations: 4,
         }
     );
 }
@@ -1044,8 +1128,18 @@ fn resident_intervals_complete_rebuild_boundaries_without_transfers() {
 #[ignore = "requires CUDA"]
 fn resident_schedule_matches_host_control_for_mixed_walkers_and_full_filling() {
     let mut backend = backend();
+    let reads = |scopes, calls, bytes| RawExecCounters {
+        scopes,
+        download_calls: calls,
+        download_bytes: bytes,
+        synchronizations: calls + scopes,
+        ..Default::default()
+    };
     for (nsite, ne, nqp, hops) in [(8, 4, 3, 73), (3, 3, 2, 17), (66, 32, 2, 140)] {
         let state = State::new(4, nsite, ne, nqp, false);
+        let walkers = state.geom.walkers as u64;
+        // Electron sites, real Pfaffians, window count and log amplitude.
+        let result_bytes = walkers * (4 * state.geom.n + 8 * nqp + 4 + 8) as u64;
         let mut resident = {
             let s: &mut CudaEngine = &mut backend;
             {
@@ -1080,11 +1174,13 @@ fn resident_schedule_matches_host_control_for_mixed_walkers_and_full_filling() {
             .unwrap();
             let mut accepted = vec![0i32; 4];
             loop {
+                let before = raw_exec_counters();
                 let progress = {
                     let s: &mut CudaEngine = &mut backend;
                     host_control.run(s)
                 }
                 .unwrap();
+                assert_eq!(raw_exec_counters() - before, reads(1, 3, 12 * walkers));
                 let mut rebuild = vec![];
                 for (w, &(_, flag, count)) in progress.iter().enumerate() {
                     accepted[w] += count;
@@ -1101,18 +1197,24 @@ fn resident_schedule_matches_host_control_for_mixed_walkers_and_full_filling() {
                 }
                 .unwrap();
             }
+            let before = raw_exec_counters();
             let actual = {
                 let s: &mut CudaEngine = &mut backend;
                 resident.snapshot(s)
             }
             .unwrap();
+            // The resident API checks one status word in a separate scope.
+            assert_eq!(raw_exec_counters() - before, reads(2, 5, 4 + result_bytes));
+            let before = raw_exec_counters();
             let expected = {
                 let s: &mut CudaEngine = &mut backend;
                 host_control.download_all(s)
             }
             .unwrap();
+            assert_eq!(raw_exec_counters() - before, reads(1, 4, result_bytes));
             assert_eq!(actual.ele, expected.ele);
             assert_eq!(actual.aw, expected.aw);
+            let before = raw_exec_counters();
             assert_eq!(
                 {
                     let s: &mut CudaEngine = &mut backend;
@@ -1121,6 +1223,7 @@ fn resident_schedule_matches_host_control_for_mixed_walkers_and_full_filling() {
                 .unwrap(),
                 accepted
             );
+            assert_eq!(raw_exec_counters() - before, reads(2, 2, 4 + 4 * walkers));
             for (a, b) in actual.pf.iter().zip(&expected.pf) {
                 assert!(
                     (a - b).abs() <= 1e-12 + 1e-12 * b.abs(),

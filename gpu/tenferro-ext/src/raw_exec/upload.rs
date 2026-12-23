@@ -92,6 +92,8 @@ impl RawExec<'_, '_> {
     /// The source bytes must be ready for immediate access, with no pending
     /// device writes. The device range must be writable for the full byte
     /// length of `data` and remain valid through the enqueued write.
+    /// Preserve initialized values in numerical tensors. Use
+    /// [`Self::alloc_bytes`] for payloads with uninitialized padding.
     /// Do not start concurrent graph capture on this session's stream.
     pub unsafe fn upload<T: Copy>(&self, dst: DevPtr, data: &[T]) -> Result<()> {
         if mem::size_of_val(data) == 0 {
