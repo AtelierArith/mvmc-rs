@@ -72,7 +72,7 @@ pub unsafe extern "ptx-kernel" fn pfinv_reference_c64(
     status: *mut i32,
     n: i32,
 ) {
-    Plane::at_block(a, w, out, pf, status, n).reference::<Generic>();
+    Plane::at_block(a, w, out, pf, status, n).reference::<Generic<true>>();
 }
 
 /// One 2x2 or 4x4 plane per walker, with identity electron sites.

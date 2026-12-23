@@ -858,6 +858,43 @@ negative real control for the combined solver. The cofactor
 Pf·B01 = p retains the original eight-epsilon bound for every
 configuration, as do the zero and nearby imaginary pivot checks.
 
+### Isolated exact axis ratios in complex batches (#1478)
+
+The standalone batched solver reports A⁻¹. The sampler stores −A⁻¹.
+For a signed phase u in {1, −1, i, −i}, use A03 = conjugate(u),
+A12 = u p and A23 = p with A01 = −1+δ. Then Pf = δp and, when
+δ is nonzero, δ(A⁻¹)01 = −1. Pairing a tridiagonal tail of ones
+from the far end leaves the same leading problem. This tests the
+sign and magnitude without deriving expectations from a second solver.
+
+The first loss can occur when multiplying a rounded reciprocal by
+an exact multiple of the pivot. The same issue arises with A01 = s+δ,
+A02 = s u p, A13 = conjugate(u), A23 = p. This time the nonzero
+product enters with a minus sign. Check both orientations and both
+ways of zeroing the other term. The factor s may be a dyadic scale
+such as 1/2, 3/2, 2 or 3. The quotient must lie on a coordinate axis.
+A reversible power-of-two shift or two zero product residuals in a
+safe exponent range prove the relation using the original lanes.
+A general complex quotient stays on the ordinary path.
+
+The CPU tensor path keeps tenferro's division, broadcast products and
+addition and subtraction. Correct a product only at an entry whose
+other product has a zero factor. Within a single column one entry can
+need the correction while another needs both products to round together.
+The six-row tests check this distinction. Other controls move a single
+operand one representable step away from an exact ratio.
+
+The standalone complex CUDA panel works from the opposite end of
+the matrix. When the input has a cancelling axis ratio or identical
+terms, the upper solve can preserve a remainder that the panel
+would lose. This changes the choice of factorization. Only an actual
+zero pivot determines singularity. A separate specialization keeps
+the resident sampler's update order. Use zero status on success,
+require the first failing row and zero-filled output on singular
+planes, and check both triangles against the analytic cofactors.
+For the device controls allow 16 binary64 epsilons relative for
+the short products and divisions, with no absolute floor.
+
 ### Growth in a full skew update (#1451)
 
 In the [C 1.5.0 reproducer](https://github.com/tmisawa/Julia-mVMC/issues/150),

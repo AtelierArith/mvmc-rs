@@ -210,6 +210,38 @@ impl<'a, T: PfScalar> Ops<'a, T> {
             .sub_read(upper.as_read(), lower.into_tensor_read()?)
     }
 
+    // Keep the tenferro broadcast products. Which term vanishes can
+    // differ even between two entries in the same column (#1478).
+    fn repair_isolated_products(
+        k: usize,
+        x: &Tensor,
+        y: &Tensor,
+        pivot: &Tensor,
+        add: &mut Tensor,
+        sub: &mut Tensor,
+    ) -> R<()> {
+        let x = x.as_slice::<Complex64>()?;
+        let y = y.as_slice::<Complex64>()?;
+        for (q, &p) in pivot.as_slice::<Complex64>()?.iter().enumerate() {
+            let col = q * k..(q + 1) * k;
+            let Some(ratios) = pfapack::ltl::IsolatedRank2::new(&x[col.clone()], &y[col], p) else {
+                continue;
+            };
+            // Shape [k, k, P], with the row index contiguous. The lower
+            // triangle is reconstructed after the sum and subtraction.
+            let plane = q * k * k..(q + 1) * k * k;
+            let a = &mut add.as_slice_mut::<Complex64>()?[plane.clone()];
+            let b = &mut sub.as_slice_mut::<Complex64>()?[plane];
+            for j in 1..k {
+                for i in 0..j {
+                    let t = i + j * k;
+                    (a[t], b[t]) = ratios.products(i, j, a[t], b[t]);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Returns `(A_factored, pivots (n x [P] f64, 0-based), info [P] f64 (1-based row, 0 = ok))`.
     fn ltl(&mut self, mut a: Tensor) -> R<(Tensor, Vec<Tensor>, Tensor)> {
         let (n, p) = (self.n, self.p);
@@ -285,7 +317,10 @@ impl<'a, T: PfScalar> Ops<'a, T> {
                 let t2j = self.rs(t2, &[kk, p])?;
                 let blk = self.sl(&a2, &[0, 0, 0], &[kk, kk, p])?;
                 let mut xt = self.mul(&x, &t1j)?;
-                let yt = self.mul(&y, &t2j)?;
+                let mut yt = self.mul(&y, &t2j)?;
+                if T::IS_COMPLEX && kk > 1 {
+                    Self::repair_isolated_products(kk, &x, &y, &tau, &mut xt, &mut yt)?;
+                }
                 let xs = self.rs(t2j, &[kk, 1, p])?;
                 if overflow {
                     // Keep X_i * (alpha * Y_j) in every finite column.

@@ -50,9 +50,9 @@ trait Layout<T: PfScalar> {
     unsafe fn product(plane: Plane<T>, s: Scratch<T>) -> bool;
 }
 
-struct Generic;
+struct Generic<const EXACT_RATIOS: bool = false>;
 
-impl<T: PfScalar> Layout<T> for Generic {
+impl<T: PfScalar, const EXACT_RATIOS: bool> Layout<T> for Generic<EXACT_RATIOS> {
     #[inline(always)]
     unsafe fn scratch(n: i32) -> Scratch<T> {
         let vt = dynamic_shared::<T>();
@@ -105,15 +105,35 @@ impl<T: PfScalar> Layout<T> for Generic {
                 // pivot-bounded alpha*X on the left only for this term.
                 let yj = *y.at(j);
                 let xi = *x.at(i);
+                let xj = *x.at(j);
+                let yi = *y.at(i);
                 let t1 = alpha * yj;
-                let t2 = alpha * *x.at(j);
-                let (left, right) = if t1.finite() {
-                    (xi, t1)
+                let t2 = alpha * xj;
+                let mut add = if t1.finite() {
+                    xi * t1
                 } else {
-                    (alpha * xi, yj)
+                    (alpha * xi) * yj
                 };
+                let mut sub = yi * t2;
+                // A zero in either vector may leave one ratio isolated.
+                // If both terms contribute they can cancel each other's
+                // rounding, even beside a repaired cell (#1478).
+                if EXACT_RATIOS {
+                    let first = !(xi.is_zero() || yj.is_zero());
+                    let second = !(xj.is_zero() || yi.is_zero());
+                    if first != second {
+                        let value = if first { yj } else { yi };
+                        if let Some(scale) = value.axis_ratio(*x.at(k)) {
+                            if first && add.finite() {
+                                add = xi * scale;
+                            } else if second && sub.finite() {
+                                sub = xj * scale;
+                            }
+                        }
+                    }
+                }
                 let c = a.at(i + j * n);
-                *c = (*c + left * right) - *y.at(i) * t2;
+                *c = (*c + add) - sub;
             }
         }
         sync();
@@ -569,10 +589,46 @@ impl<T: PfScalar> Plane<T> {
 }
 
 impl<T: ResidentScalar> Plane<T> {
+    /// Paired elimination starts at the opposite end. A rounded panel
+    /// multiplier can destroy an exact cancellation or its tiny remainder.
+    /// Prefer the upper solve when an exact real or imaginary ratio
+    /// makes an update smaller than both operands, or its terms are
+    /// identical. The resulting pivot alone decides INFO.
+    #[inline(always)]
+    unsafe fn axis_cancellation(self, yr: T, r: i32, k: i32) -> bool {
+        let Self { a, n, .. } = self;
+        if k < 2 || r >= k || k + 1 >= n || yr == T::ZERO {
+            return false;
+        }
+        let x = a.at((k + 1) * n);
+        let Some(ratio) = yr.axis_ratio(*x.at(k)) else {
+            return false;
+        };
+        let xr = *x.at(r);
+        for s in 0..k {
+            let xs = *x.at(s);
+            if r == s || xs == T::ZERO {
+                continue;
+            }
+            let c = *a.at(r.min(s) + r.max(s) * n);
+            let ys = *a.at(s + k * n);
+            if xr == T::ZERO || ys == T::ZERO {
+                let term = xs * ratio;
+                let residual = if s < r { c + term } else { c - term };
+                if residual.max_component() < c.max_component().min(term.max_component()) {
+                    return true;
+                }
+            } else if c == T::ZERO && xr == xs && yr == ys {
+                return true;
+            }
+        }
+        false
+    }
+
     /// The paired path consumes A and produces the factors directly in
     /// OUT. Preserve the input in W for the reference failure/status path.
     #[inline(always)]
-    unsafe fn panel(self) -> bool {
+    unsafe fn panel<const EXACT_RATIOS: bool>(self) -> bool {
         let Self { a, w, out, n, .. } = self;
         let tau = dynamic_shared::<T>();
         let u = tau.at(n);
@@ -580,15 +636,33 @@ impl<T: ResidentScalar> Plane<T> {
         let permutation = diagonal.at(n / 2).cast::<i32>();
         let status = shared!(panel_status, i32);
         let mut tiny = false;
-        for i in block_range(0, n * n) {
+        let mut zero = false;
+        let mut distant = false;
+        for (i, j, k) in plane_cells(n) {
             let value = *a.at(i);
             *w.at(i) = value;
             tiny |= value.tiny();
+            if EXACT_RATIOS {
+                zero |= j < k && value == T::ZERO;
+                distant |= j + 1 < k && value != T::ZERO;
+            }
         }
-        // Preserve a tiny divisor through the next tridiagonal product.
+        // Either orientation needs a zero and a nonzero outside the
+        // first superdiagonal. The subtractive term can have both
+        // nonzero factors on the second superdiagonal.
         if T::COMPLEX {
-            if sync_or(tiny) {
-                return false;
+            if sync_or(tiny | zero) {
+                // Preserve a tiny divisor through the next tridiagonal product.
+                if !EXACT_RATIOS || sync_or(tiny) {
+                    return false;
+                }
+                if sync_or(distant) {
+                    let upper =
+                        plane_cells(n).any(|(i, j, k)| self.axis_cancellation(*a.at(i), j, k));
+                    if sync_or(upper) {
+                        return false;
+                    }
+                }
             }
         } else {
             sync();
@@ -626,7 +700,7 @@ pub(crate) unsafe fn body_f64(
     let plane = Plane::at_block(a, w, out, pf, st, n);
     if n < 64 || n & 1 != 0 {
         plane.reference::<Generic>();
-    } else if n >= 128 || !plane.panel() {
+    } else if n >= 128 || !plane.panel::<false>() {
         // The resident Julia paired kernel uses this independent C-order
         // factorization as its cancellation fallback for large real planes.
         plane.reference::<Wide>();
@@ -634,7 +708,7 @@ pub(crate) unsafe fn body_f64(
 }
 
 #[inline(always)]
-pub(crate) unsafe fn body_c64(
+pub(crate) unsafe fn body_c64<const STANDALONE: bool>(
     a: *mut Complex,
     w: *mut Complex,
     out: *mut Complex,
@@ -643,8 +717,8 @@ pub(crate) unsafe fn body_c64(
     n: i32,
 ) {
     let plane = Plane::at_block(a, w, out, pf, st, n);
-    if n < 64 || n & 1 != 0 || !plane.panel() {
-        plane.reference::<Generic>();
+    if n < 64 || n & 1 != 0 || !plane.panel::<STANDALONE>() {
+        plane.reference::<Generic<STANDALONE>>();
     }
 }
 
@@ -683,7 +757,7 @@ pub unsafe extern "ptx-kernel" fn pfinv_c64(
     st: *mut i32,
     n: i32,
 ) {
-    body_c64(a, w, out, pf, st, n);
+    body_c64::<true>(a, w, out, pf, st, n);
 }
 
 #[no_mangle]
@@ -707,5 +781,5 @@ pub unsafe extern "ptx-kernel" fn pfinv_c32(
     st: *mut i32,
     n: i32,
 ) {
-    Plane::at_block(a, w, out, pf, st, n).reference::<Generic>();
+    Plane::at_block(a, w, out, pf, st, n).reference::<Generic<true>>();
 }
