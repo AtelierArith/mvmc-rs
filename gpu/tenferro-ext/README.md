@@ -97,7 +97,9 @@ separately.
   See the [paired comparison](../../docs/design/tenferro-015.md#complete-fp64-results-on-cuda-1469)
   for the staging and synchronization checks.
 * SR contractions use tenferro via `dot_general_f64_into`. The FP64 cuBLAS
-  fallback handles unsupported or unavailable contraction backends.
+  fallback handles unsupported or unavailable contraction backends. A foreign
+  CUDA allocation is a runtime error, even for an empty output. The helper
+  checks that case with tenferro's allocation domain before dispatch (#1472).
 * `DeviceBuffer` stores a tenferro `Tensor` and a logical byte length for the
   raw kernel ABI. Opaque bytes and cuRAND UInt32 words use aligned i32 backing.
   `RawExec::ptr` borrows the typed storage for validation in the current session.
