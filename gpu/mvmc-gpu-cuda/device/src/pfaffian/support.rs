@@ -8,6 +8,7 @@ use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Support {
+    Cycle,
     Dense,
     Singular,
     Constrained,
@@ -15,6 +16,10 @@ pub(super) enum Support {
     Preserved,
     /// Reversed the pivot order and retained the original input.
     Reversed,
+    /// Exact row scaling with an unchanged Pfaffian.
+    Balanced,
+    /// The shift indices refer to the original row order.
+    BalancedReversed,
 }
 
 /// Use the first 4n + 4 ceil(n/32) bytes of idle scratch. The first

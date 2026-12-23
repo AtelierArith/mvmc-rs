@@ -269,6 +269,29 @@ macro_rules! inverse_workspace {
                 let n = self.n;
                 assert_eq!(a.len(), n * n);
                 assert_eq!(out.len(), n * n);
+                let upper = |i: usize, j: usize| -a[j + i * n];
+                if let Some((scale, balanced)) =
+                    crate::range::SkewScale::balance_upper::<_, true>(n, upper)
+                {
+                    if let Ok(pf) = self.compute_unscaled(&balanced, out) {
+                        if let Some(value) = scale.restore(pf, out) {
+                            if (!value.has_top_exponent() || !forced_pair_overflow(n, upper))
+                                && scale.verify_raised_columns(upper, out)
+                            {
+                                return Ok(value);
+                            }
+                        }
+                    }
+                }
+                self.compute_unscaled(a, out)
+            }
+
+            fn compute_unscaled(
+                &mut self,
+                a: &[$scalar],
+                out: &mut [$scalar],
+            ) -> Result<$scalar, PfaffianError> {
+                let n = self.n;
                 let pf = pfaffian_inverse(
                     MatRef::from_column_major_slice(a, n, n),
                     MatMut::from_column_major_slice_mut(out, n, n),

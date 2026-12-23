@@ -1038,6 +1038,201 @@ residuals against the same bound, scaling each entry by one plus the sum
 of the magnitudes of its dot-product terms. Keep the provider's explicit
 separator, mask and failure contracts separate from these successful cases.
 
+### Binary scaling through a skew inverse (#1515)
+
+For a skew matrix of order six, set the zero-based upper entries
+`(01,12,23,34,45,05) = (g,1,h,6h,f,-1/2)` and all other upper entries
+to zero. With `g = 2^501`, `h = 2^-575` and `f = 2^500`, the first rank-two
+update to entry `03` is `-3h/f`. Its magnitude is 1.5 binary64 subnormal
+units, which rounds to two. The signed cofactors give
+`Pf(A) = h(gf - 3)`, `B[1,2] = 3h/Pf(A)` and `B[3,4] = 1/(2 Pf(A))`
+for the mathematical inverse `B`. The early rounding can give
+`B[1,2] × 2^1001 = 4` even though the correctly rounded answer is 3.
+
+For this input the CPU retry forms `S = D A D` with diagonal powers of
+two whose exponents are `[0,-320,320,320,-320,0]`. Each input component
+must survive the round trip. Since `det(D) = 1`, the Pfaffian is unchanged
+and `B = D S⁻¹ D`. Keep the scale through both triangular operations.
+Check both inverse triangles against the
+[cofactors](../tests/support/rank_update_range.rs) and both residuals at
+16 machine epsilons, allowing for the final rounding of an unrepresentable
+component. Check [loss in the scaled inverse](../tests/support/raised_cofactor.rs)
+separately. A reversible input shift can still make a finite inverse
+entry overflow or round to zero in the scaled units.
+
+For unequal pivots, test each combination of exponents from 300, 500,
+700 and 800 for `g` and `f`. Use `h = 2^-577` when both exponents are
+800 to keep the Pfaffian finite. With `f = 2^800`, raising row 2 by
+320 bits can erase the cofactor `B[2,5] ≈ -6/f` in the scaled inverse.
+A complete solve can give the full 640-bit shift to row 3 alone and
+its opposite to row 4. When a separate pivot needs the one-sided
+elimination order from #1467, retain that order and check the
+[mixed cases](../tests/support/mixed_rank_update.rs) in both directions.
+
+For a pivot with tiny neighbors on both sides, use the eight-row upper
+superdiagonal `[1,1,h,6h,f,t,z]`, with `A05 = -1/2`, `A25 = 1/2`,
+`A46 = x` and all other upper entries zero. Take
+`(h,f,t,z) = (2^-400,2^800,2^-1000,2^-960)`. The last vertex forces
+the pair `67`. The two chords cancel in `Pf(A) = hfz = 2^-560`.
+The cofactors give `B12 = 3/f`, `B07 = B27 = -6t/(fz)` and
+`B17 = x/(2fz)`.
+
+With `x = t` the forward update `-3h/f` and the reversed multiplier
+`x/f` both round to zero. Shrinking rows 4 and 5 by 320 bits and
+raising row 6 by 640 recovers the multiplier but its next product
+still rounds to zero. Use shifts of −399, −399 and +798 in this case.
+The scaled pivot is 4, the multiplier is `2^-603` and the next product
+has magnitude `2^-1003`. Keep every input component reversible and
+restore the inverse only after the solve.
+
+With `x = 1`, the update `A35 - 6ht` rounds to zero and can cause
+a spurious even `INFO = 2` in the standalone batch. In the upper
+factorization the last column of `U` is the last coordinate vector.
+Deleting that vertex therefore restricts the triangular congruence to
+the other rows. A true separator at even index `k` would leave an odd
+trailing block of `T`. Its null vector
+has `k` leading zeros, preserved by the lower triangular `U^-T`.
+Deleting any of those `k` indices as well would leave a singular minor.
+The initial pivot is fixed by the sole partner of the last vertex.
+Among the remaining six minors, five have a single forced matching,
+so at most one can vanish. Check both products of the replacement
+inverse component by component, carrying exponents even below the
+smallest subnormal. The [batch tests](../crates/mvmc-gpu/tests/rank_update_range.rs)
+retain the first diagnostic on a true zero or exact cancellation.
+They also reject a replacement that loses a cofactor in either triangle.
+
+A permutation can expose the same narrow multiplier in both directions.
+If removing one endpoint of the dominant pivot leaves a path, the CPU
+retry orders that path so the two pivot columns have one active neighbor.
+It inserts the removed endpoint next to its partner and restores both
+inverse indices and the Pfaffian sign after the solve. For example, map
+sites 0 through 7 to \`[1,7,0,2,5,4,6,3]\` with \`x = t\` above. The last
+vertex now has two partners. The ordinary update loses a term of
+magnitude \`2^-1399\` and reports \`INFO = 2\`. The replacement must give
+\`Pf = -hfz\` and \`B[7,0] = 3/f\`.
+
+The [separator check](../crates/pfapack/src/range/separator.rs) also
+accepts a nonzero minor proved by two forced terms with disjoint
+magnitude bounds. A pivot whose largest component exceeds twice every
+competing component must lie outside the leading set. When several
+leading sets remain, a singular trailing block for each one rules out
+a separator in a provably nonsingular matrix. An inconclusive proof
+retains the original separator and the zero-filled inverse. An original
+success keeps its status even if exact
+arithmetic would have cancelled an intermediate pivot. In that case
+check the recovered cofactors against the same signed analytic inverse.
+
+An earlier nonzero lane can veto a retry if both triangles agree on an
+unscaled entry or a large shift could have lost a subnormal. Override
+that veto only if the input proves the whole cofactor must round to zero.
+The [cofactor check](../crates/pfapack/src/range/cofactor.rs) uses
+`|B[i,j]| = |Pf(A without i,j)| / |Pf(A)|`. Removing a forced pair
+preserves singularity. An empty row or two remaining rows related by
+a factor of `±1` or `±i` prove an exact zero. For a single matching,
+sum the exponents of the largest component of each edge. On an
+`m`-vertex minor this sum `e` bounds the product magnitude between
+`2^e` and `2^(e + 3m/4)`. A nonzero numerator can therefore justify
+a zero only if the quotient bound falls below half a subnormal quantum.
+The [sampler tests](../crates/mvmc-core/tests/rank_update_range.rs)
+cover both causes, including the nearby case where `B[2,7]` still
+occupies three subnormal quanta.
+
+The [split API](../crates/pfapack/tests/rank_update_range.rs) publishes
+`U,T` in the original units. UTU2 can carry a tiny quotient through a
+later pivot or a large multiplier in `Mᵀ C`, where `M = U⁻¹` and
+`C = T⁻¹ M`. It cannot reconstruct a nonzero factor that already rounded
+to zero. For example, swapping sites 4 and 5 above requires
+`U[0,2] = -3h/(gf) = -1.5 × 2^-1575` in the pivoted upper factor.
+Use the combined inverse for such inputs.
+
+To reproduce the CPU permutation check, take all 720 permutations of
+the six indices for each `g = 2^e`, `e ∈ {501,700,1000}`, and
+`h ∈ {2^-575, i × 2^-575}`. Apply the same permutation to both indices
+of the reference inverse and its parity to the Pfaffian. In this
+4,320-case grid the [CPU batch providers](../crates/mvmc-gpu/tests/rank_update_range.rs)
+and the combined colmat adapter recover every checked cofactor. The split
+solve recovers 3,600 cases. In the remaining 720, restoring a component
+of `U` to binary64 in the original units would lose that component.
+
+#### Rust device scaling and row order
+
+The [device solver](../gpu/mvmc-gpu-cuda/device/src/pfaffian/equilibrate.rs)
+stores the two row sets in the block's existing pivot scratch. A plane
+retains its input scale if any real or imaginary component would fail
+the round trip. For a sparse path of at most 192 rows the solver can
+also [change the elimination order](../gpu/mvmc-gpu-cuda/device/src/pfaffian/equilibrate/path.rs).
+An odd permutation negates the first row and column so the combined
+transformation has determinant one. Both inverse indices and that sign
+must be restored before applying the original row scales.
+
+For example, move the six sites above to `[1,2,3,4,0,5]` with
+`g = 2^700`, `f = 2^500`, `h = 2^-575`. In a paired traversal the
+smaller pivot can form a Schur entry of order `2^-753`. The next
+division by `2^380` would erase it. Starting with the larger pivot
+retains the cofactor. Check both parities and a phase on the small edges.
+
+An independent [bridge test](../gpu/mvmc-gpu-cuda/src/pfaffian_flanked_tests.rs)
+uses `A01 = A45 = 1`, `A23 = F = 2^800`, `A12 = A34 = t = 2^-275`,
+`A05 = u = 2^-500` and `A14 = z`. Then
+`Pf = F(1 + zu) + ut²` and `B14 = -uF/Pf`. Raising both endpoints of
+the chord by 320 bits would erase the scaled inverse entry. Even at the
+original scale, pivoting on the chord can lose one triangle before
+skew averaging and leave half the answer. The resident solve keeps a
+nonzero normal diagonal when it attains the maximum magnitude of the
+remaining row. The controls include 2, its next larger binary64 neighbor
+and `2^180`. Check the mathematical inverse in the standalone batch
+and its negative after resident publication.
+
+#### Cycles with an alternate path
+
+For a large pivot flanked by two small edges, a second path can
+amplify a cofactor that was lost before the triangular solve. Even
+a finite factor product can then miss one of two equal contributions.
+For instance, take `F = 2^800`, `t = 2^-275`, `y = 2^400` and set
+
+```text
+A01 = A14 = 1/F      A05 = A45 = y
+A12 = A24 = t        A23 = F
+```
+
+Use skew symmetry and zeros elsewhere. In the Pfaffian expansion,
+the two edges with value `t` share a vertex and cannot both occur.
+Each perfect matching contributes `y`, so the answer is `2y`.
+Forming `(1/F)/y` first would round it to zero.
+
+The [cycle solver](../gpu/mvmc-gpu-cuda/device/src/pfaffian/equilibrate/cycle.rs)
+checks every edge before applying a cofactor formula. It requires a
+single exterior path and axial powers of two for the pivot and the
+path edges. The two small edges and an optional chord must also meet
+phase and exponent bounds. Alternating products along the path give
+the Pfaffian and the signed deletion minors. The solver stores binary
+exponents and quarter turns in existing scratch. For subnormal outputs
+it compares against the adjacent rounding midpoint before restoring
+the physical exponent. The test includes both sides of the smallest
+midpoint, where even the sign of a correction can be lost.
+
+The ordinary factorization retains its failure status. If the path
+cannot be certified, its Pfaffian is subnormal or nonfinite, or an
+inverse component is out of range, the existing solve handles the
+plane. A BackFlow move already used its trial Pfaffian for acceptance.
+The cofactor path can verify that trial and supply an inverse, but
+cannot replace the trial. No additional device transfer is needed.
+
+The 1024-thread real entry point accepts even orders of at least 128.
+Use the wide reduction directly, with 32 warp slots. In the affected
+combined entry, the PTX placed the inverse permutation at byte offset
+`384 + 36n` in dynamic shared memory, after four real columns, warp
+scratch and `n` pivot indices. The sm_86 code from ptxas 12.9.86
+initialized it at `384 + 33n` instead. This overwrote part of the pivot
+list at order 128 and gave a misaligned access at order 130. The same
+PTX built with ptxas 12.8.93 used the expected address.
+
+A unit chain with first five weights 8, 4, 2, 1, 1/2 has Pfaffian 8
+in either orientation. The Pfaffian and success code alone cannot
+detect lost writes in the final product. Check every inverse entry for
+finiteness and both multiplication orders at 128 and 130, exercising
+the tiled product and its untiled counterpart.
+
 ### Resident sampler refactorization (#1455)
 
 The CUDA sampler can rebuild an invalid plane inside a thread block. On

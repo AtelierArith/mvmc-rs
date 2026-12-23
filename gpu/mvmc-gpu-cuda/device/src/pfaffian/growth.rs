@@ -64,18 +64,35 @@ pub(super) unsafe fn prepare_input<T: PfScalar>(
         while i < j {
             let x = *a.at(i + j * n);
             preserve |= large(x);
-            wide |= panel::extreme(x);
+            wide |= if T::Real::MAX_EXPONENT == f32::MAX_EXP {
+                equilibrate::tiny_edge(x) || x.max_component() >= ldexp(1., 96)
+            } else {
+                panel::extreme(x)
+            };
             i += 32;
         }
         j += block_dim() >> 5;
     }
-    let shape = support::inspect(|i, j| *a.at(i + j * n), n, forced, dynamic_shared(), wide);
-    if shape != Support::Constrained || !sync_or(wide) {
+    let double = T::Real::MAX_EXPONENT == f64::MAX_EXP;
+    let shape = if double {
+        support::inspect(|i, j| *a.at(i + j * n), n, forced, dynamic_shared(), wide)
+    } else {
+        Support::Dense
+    };
+    if (double && shape != Support::Constrained) || !sync_or(wide) {
         return shape;
     }
-    let growth = sync_or(preserve);
-    if !growth && panel::direct_order(a, n) != panel::Order::FromStart {
-        return shape;
+    let growth = double && sync_or(preserve);
+    let mut balanced = false;
+    if !growth {
+        let (order, scaled) = equilibrate::ordered::<T, false>(a, w, n);
+        if order == panel::Order::ScaledRows && equilibrate::cycle::capture(a, n, w.cast()) {
+            return Support::Cycle;
+        }
+        if order != panel::Order::FromStart {
+            return if scaled { Support::Balanced } else { shape };
+        }
+        balanced = scaled;
     }
     for (index, i, j) in plane_cells(n) {
         if i < j {
@@ -95,7 +112,11 @@ pub(super) unsafe fn prepare_input<T: PfScalar>(
         }
     }
     sync();
-    Support::Reversed
+    if balanced {
+        Support::BalancedReversed
+    } else {
+        Support::Reversed
+    }
 }
 
 #[inline(never)]

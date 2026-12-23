@@ -563,3 +563,110 @@ fn tiny_rhs_does_not_disappear_next_to_a_large_complex_component() {
     }
     check_small_rhs::<f64>(&mut engine, 128, "pfinv_f64_wide");
 }
+
+#[path = "../../../tests/support/raised_cofactor.rs"]
+mod raised;
+#[path = "../../../tests/support/rank_update_range.rs"]
+mod ring;
+
+#[test]
+#[ignore = "requires CUDA including the reference and paired refactor paths"]
+fn tiny_rank_update_retains_the_cofactors_on_device() {
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    for n in [6, 64, 66, 128] {
+        check_rank_update::<f64>(&mut engine, n);
+        check_rank_update::<Complex64>(&mut engine, n);
+    }
+}
+
+fn check_rank_update<T: TestScalar>(engine: &mut CudaEngine, n: usize) {
+    use ring::Ring;
+    let mut samples = Vec::new();
+    let mut input = Vec::new();
+    for phase in [Complex64::ONE, Complex64::I, Complex64::new(1., 1.)] {
+        if !T::COMPLEX && phase.im != 0. {
+            continue;
+        }
+        for (left, right, small) in [
+            (501, 500, -575),
+            (498, 500, -578),
+            (512, 500, -519),
+            (700, 500, -575),
+        ]
+        .into_iter()
+        .chain(ring::wider(n))
+        {
+            for reversed in [false, true] {
+                let case = Ring {
+                    n,
+                    left,
+                    right,
+                    small,
+                    phase,
+                    reversed,
+                };
+                let a = case.matrix(n == 66);
+                input.extend(a.iter().map(|z| T::from_pair(z.re, z.im)));
+                samples.push((case, a));
+            }
+        }
+    }
+    // A reversible D A D alone does not guarantee a representable
+    // intermediate inverse. Retain single cofactors at both limits.
+    let mut targets = Vec::new();
+    for phase in [Complex64::ONE, Complex64::I] {
+        if !T::COMPLEX && phase.im != 0. {
+            continue;
+        }
+        raised::cases(n, phase, |a, i, j, expected| {
+            input.extend(a.iter().map(|z| T::from_pair(z.re, z.im)));
+            targets.push((i, j, expected));
+        });
+    }
+    let count = samples.len() + targets.len();
+    let elem = |values: &[f64], k| {
+        if T::COMPLEX {
+            Complex64::new(values[2 * k], values[2 * k + 1])
+        } else {
+            Complex64::from(values[k])
+        }
+    };
+    let check = |inv: &[f64], pf: &[f64], sign: f64| {
+        for (q, (case, a)) in samples.iter().enumerate() {
+            case.check(a, elem(pf, q), |i, j| elem(inv, i + n * (j + q * n)) * sign);
+        }
+        for (k, &(i, j, expected)) in targets.iter().enumerate() {
+            let offset = (k + samples.len()) * n * n;
+            for got in [
+                elem(inv, offset + i + n * j) * sign,
+                -elem(inv, offset + j + n * i) * sign,
+            ] {
+                for (a, b) in [(got.re, expected.re), (got.im, expected.im)] {
+                    assert!(
+                        (a - b).abs() <= 16. * f64::EPSILON * b.abs(),
+                        "n={n} sign={sign} case={k} B{i}{j}={got:?} expected {expected:?}"
+                    );
+                }
+            }
+        }
+    };
+    let kernels = if T::COMPLEX {
+        ["pfinv_c64", "pfinv_reference_c64"]
+    } else {
+        ["pfinv_f64", "pfinv_reference_f64"]
+    };
+    let wide = (!T::COMPLEX && n >= 128).then_some("pfinv_f64_wide");
+    for kernel in kernels.into_iter().chain(wide) {
+        let (inv, pf, info) =
+            super::rebuild(engine, kernel, T::as_f64_lanes(&input), n, T::lanes());
+        assert_eq!(info, vec![0; count], "{kernel} n={n}");
+        check(&inv, &pf, 1.);
+    }
+    let r = probe(engine, n, &input, Mode::Refactor, false);
+    assert_eq!(r.valid, vec![1; count], "resident n={n}");
+    assert_eq!(r.all, 1);
+    check(T::as_f64_lanes(&r.inv), T::as_f64_lanes(&r.pf), -1.);
+}
+
+#[path = "pfaffian_flanked_tests.rs"]
+mod flanked;

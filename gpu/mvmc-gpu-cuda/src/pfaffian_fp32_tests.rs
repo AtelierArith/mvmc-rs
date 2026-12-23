@@ -6,6 +6,9 @@ use super::{
 use num_complex::Complex64 as Z;
 use tenferro_ext::raw_exec::{raw_exec_counters, RawExecCounters};
 
+#[path = "pfaffian_fp32_range_tests.rs"]
+mod range;
+
 const EDGES: [(usize, usize); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
 
 // Uppers in EDGES order, first failed pivot (or -1 for a nonfinite Pf),

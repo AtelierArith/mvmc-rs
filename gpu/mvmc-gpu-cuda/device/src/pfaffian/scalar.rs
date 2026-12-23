@@ -227,6 +227,10 @@ pub(crate) trait PfScalar:
     fn from_real(value: f64) -> Self;
     fn score(self) -> Self::Real;
     fn max_component(self) -> f64;
+    #[inline(always)]
+    fn min_nonzero_component(self) -> f64 {
+        self.max_component()
+    }
     fn nonzero_below(self, limit: f64) -> bool;
     fn axial(self) -> bool;
     fn quarter_turns(self) -> i32;
@@ -382,6 +386,14 @@ macro_rules! scalar_types {
             #[inline(always)]
             fn max_component(self) -> f64 {
                 self.re.abs().max(self.im.abs()) as f64
+            }
+            #[inline(always)]
+            fn min_nonzero_component(self) -> f64 {
+                if self.axial() {
+                    self.max_component()
+                } else {
+                    self.re.abs().min(self.im.abs()) as f64
+                }
             }
             #[inline(always)]
             fn nonzero_below(self, limit: f64) -> bool {
