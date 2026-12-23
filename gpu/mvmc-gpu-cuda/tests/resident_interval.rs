@@ -4,8 +4,8 @@ use mvmc_core::pfaffian::calc_m_all_real;
 use mvmc_core::state::{InvMColMajor, SlaterElmFlat, ThreadedPfaPackWorkspace};
 use mvmc_gpu_cuda::interval::{IntervalGeometry, IntervalHost, IntervalSampler, ResidentInterval};
 use tenferro_ext::raw_exec::{
-    enqueue_raw_exec, raw_exec_counters, with_kernel_exec, with_raw_exec, DeviceRng, RawExec,
-    RawExecCounters,
+    enqueue_raw_exec, raw_exec_counters, with_kernel_exec, with_raw_exec, DeviceBuffer, DeviceRng,
+    RawExec, RawExecCounters,
 };
 use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
 use tenferro_tensor::ErrorKind;
@@ -202,8 +202,8 @@ fn full_f64_upload_rejects_graph_capture_before_allocating() {
     };
 
     let mut engine = backend();
-    let (input, counts) = with_kernel_exec(&mut engine, "prepare.capture", |exec| {
-        Ok((exec.alloc_f64(1)?, exec.alloc_i32(1)?))
+    let (input, counts, floats) = with_kernel_exec(&mut engine, "prepare.capture", |exec| {
+        Ok((exec.alloc_f64(1)?, exec.alloc_i32(1)?, exec.alloc(1)?))
     })
     .unwrap();
     let before = engine.runtime().stats().unwrap().retirement;
@@ -229,6 +229,13 @@ fn full_f64_upload_rejects_graph_capture_before_allocating() {
                 .download_i32(&counts, 1)
                 .err()
                 .map(|error| error.kind());
+            let singles = [&[][..], &[1_f32][..]]
+                .map(|values| exec.upload_f32(values).err().map(|error| error.kind()));
+            let scratch = exec.alloc(1).err().map(|error| error.kind());
+            let read_f32 = exec
+                .download_f32(&floats, 1)
+                .err()
+                .map(|error| error.kind());
             graph::destroy(stream::end_capture(stream).unwrap()).unwrap();
             [
                 uploads[0],
@@ -238,6 +245,10 @@ fn full_f64_upload_rejects_graph_capture_before_allocating() {
                 integer_uploads[1],
                 allocate,
                 read,
+                singles[0],
+                singles[1],
+                scratch,
+                read_f32,
             ]
         };
         assert_eq!(raw_exec_counters(), counters);
@@ -252,7 +263,7 @@ fn full_f64_upload_rejects_graph_capture_before_allocating() {
     let zero_fills = after.zero_fills - before.zero_fills;
     assert_eq!(
         (errors, allocations, zero_fills),
-        ([Some(ErrorKind::Unsupported); 7], 0, 0)
+        ([Some(ErrorKind::Unsupported); 11], 0, 0)
     );
 }
 
@@ -552,22 +563,51 @@ fn full_f64_download_checks_ranges_and_stream_completion() {
 #[test]
 #[ignore = "requires CUDA for typed integer transfers across two allocation domains"]
 fn full_i32_transfers_check_storage_lengths_and_scope_ownership() {
+    check_word_transfers(
+        [i32::MIN, -2, -1, i32::MAX],
+        |exec, data| exec.upload_i32(data),
+        |exec, buffer, n| exec.download_i32(buffer, n),
+        |exec| exec.alloc(4),
+    );
+}
+
+#[test]
+#[ignore = "requires CUDA for typed FP32 transfers across two allocation domains"]
+fn full_f32_transfers_check_storage_lengths_and_scope_ownership() {
+    check_word_transfers(
+        [0.125_f32, -1.5, 2.25, -512.],
+        |exec, data| exec.upload_f32(data),
+        |exec, buffer, n| exec.download_f32(buffer, n),
+        |exec| exec.alloc_i32(4),
+    );
+}
+
+// FP32 and i32 have the same width. Exercise each with the other's
+// backing allocation as well as an aligned byte buffer.
+fn check_word_transfers<T: Copy + Default + PartialEq + std::fmt::Debug>(
+    values: [T; 4],
+    upload: impl Fn(&RawExec<'_, '_>, &[T]) -> tenferro_tensor::Result<DeviceBuffer>,
+    download: impl Fn(&RawExec<'_, '_>, &DeviceBuffer, usize) -> tenferro_tensor::Result<Vec<T>>,
+    other: impl Fn(&RawExec<'_, '_>) -> tenferro_tensor::Result<DeviceBuffer>,
+) {
     use tenferro_tensor::ValidationKind;
 
     let mut owner = backend();
     let mut foreign = backend();
-    let values = [i32::MIN, -2, -1, i32::MAX];
     let before = raw_exec_counters();
-    let input = with_kernel_exec(&mut owner, "integer.write", |exec| {
+    let input = with_kernel_exec(&mut owner, "word.write", |exec| {
         let mut host = values;
-        let input = exec.upload_i32(&host)?;
-        host.fill(0);
-        let sentinel = exec.upload_i32(&[])?;
+        let input = upload(exec, &host)?;
+        host.fill(T::default());
+        std::hint::black_box(&host);
+        assert_eq!(input.byte_len(), std::mem::size_of_val(&values));
+        let sentinel = upload(exec, &[])?;
         assert!(sentinel.is_empty());
         assert_ne!(exec.ptr(&sentinel)?, 0);
         let bytes = exec.alloc_bytes(16)?;
         let padded = exec.alloc_bytes(15)?;
-        let floats = exec.alloc(4)?;
+        let wrong_type = other(exec)?;
+        let doubles = exec.alloc_f64(2)?;
         let initial = raw_exec_counters();
         for (buffer, len) in [
             (&input, 0),
@@ -578,10 +618,11 @@ fn full_i32_transfers_check_storage_lengths_and_scope_ownership() {
             (&sentinel, 1),
             (&bytes, 4),
             (&padded, 4),
-            (&floats, 4),
+            (&wrong_type, 4),
+            (&doubles, 4),
         ] {
             assert_eq!(
-                exec.download_i32(buffer, len).unwrap_err().kind(),
+                download(exec, buffer, len).unwrap_err().kind(),
                 ErrorKind::Validation(ValidationKind::InvalidArgument)
             );
         }
@@ -589,19 +630,19 @@ fn full_i32_transfers_check_storage_lengths_and_scope_ownership() {
         Ok(input)
     })
     .unwrap();
-    with_kernel_exec(&mut foreign, "integer.foreign", |exec| {
+    with_kernel_exec(&mut foreign, "word.foreign", |exec| {
         assert_eq!(
-            exec.download_i32(&input, 4).unwrap_err().kind(),
+            download(exec, &input, 4).unwrap_err().kind(),
             ErrorKind::RuntimeState
         );
         Ok(())
     })
     .unwrap();
-    let restored = with_kernel_exec(&mut owner, "integer.read", |exec| {
-        exec.download_i32(&input, values.len())
+    let restored = with_kernel_exec(&mut owner, "word.read", |exec| {
+        download(exec, &input, values.len())
     })
     .unwrap();
-    assert_eq!(restored, values);
+    assert_eq!(restored, values); // copied payload, no arithmetic
     assert_eq!(
         raw_exec_counters() - before,
         RawExecCounters {

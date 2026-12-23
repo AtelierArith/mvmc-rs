@@ -39,6 +39,7 @@ mod f64_linalg;
 mod status;
 mod upload;
 
+const DOWNLOAD_F32: &str = "RawExec::download_f32";
 const DOWNLOAD_F64: &str = "RawExec::download_f64";
 const DOWNLOAD_I32: &str = "RawExec::download_i32";
 
@@ -308,27 +309,36 @@ mod buffer_tests {
         assert!(other.full::<f64>(1, DOWNLOAD_F64).is_err());
     }
 
-    #[test]
-    fn full_i32_results_require_complete_typed_values_even_for_word_aligned_bytes() {
-        let words = || TypedTensor::from_vec_col_major([2], vec![i32::MIN, i32::MAX]).unwrap();
-        let exact = DeviceBuffer::vector(words(), 8);
-        assert_eq!(exact.full::<i32>(2, DOWNLOAD_I32).unwrap().shape(), &[2]);
+    fn check_word_vector<T: TensorScalar>(op: &'static str, values: [T; 2], other: DeviceBuffer) {
+        let vector = || TypedTensor::from_vec_col_major([2], values.to_vec()).unwrap();
+        let exact = DeviceBuffer::vector(vector(), 8);
+        assert_eq!(exact.full::<T>(2, op).unwrap().shape(), &[2]);
         for len in [0, 1, 3, usize::MAX] {
-            assert!(exact.full::<i32>(len, DOWNLOAD_I32).is_err());
+            assert!(exact.full::<T>(len, op).is_err());
         }
-        let sentinel = TypedTensor::from_vec_col_major([1], vec![0_i32]).unwrap();
-        let floats = TypedTensor::from_vec_col_major([2], vec![0_f32; 2]).unwrap();
+        let words = || TypedTensor::from_vec_col_major([2], vec![0_i32; 2]).unwrap();
+        let sentinel = TypedTensor::from_vec_col_major([1], vec![values[0]]).unwrap();
         for buffer in [
             DeviceBuffer::bytes(words(), 8),
             DeviceBuffer::bytes(words(), 5),
-            DeviceBuffer::vector(words(), 4),
+            DeviceBuffer::vector(vector(), 4),
             DeviceBuffer::vector(sentinel, 0),
-            DeviceBuffer::vector(floats, 8),
+            other,
         ] {
             for len in [0, 1, 2] {
-                assert!(buffer.full::<i32>(len, DOWNLOAD_I32).is_err());
+                assert!(buffer.full::<T>(len, op).is_err());
             }
         }
+    }
+
+    #[test]
+    fn full_f32_and_i32_results_require_complete_typed_values_even_for_word_aligned_bytes() {
+        let words = [i32::MIN, i32::MAX];
+        let floats = [-0.5_f32, 1.25];
+        let ints = TypedTensor::from_vec_col_major([2], words.to_vec()).unwrap();
+        let reals = TypedTensor::from_vec_col_major([2], floats.to_vec()).unwrap();
+        check_word_vector(DOWNLOAD_F32, floats, DeviceBuffer::vector(ints, 8));
+        check_word_vector(DOWNLOAD_I32, words, DeviceBuffer::vector(reals, 8));
     }
 
     #[test]
@@ -455,6 +465,8 @@ impl<'r, 's> RawExec<'r, 's> {
 
     /// Allocate a zero-filled dense f32 buffer.
     pub fn alloc(&self, floats: usize) -> tenferro_tensor::Result<DeviceBuffer> {
+        // As with i32, a captured zero fill cannot initialize the result.
+        self.transfer_stream("RawExec::alloc")?;
         self.alloc_vector::<f32>(floats)
     }
 
@@ -481,6 +493,12 @@ impl<'r, 's> RawExec<'r, 's> {
     /// The host slice can be reused as soon as this call returns. Reject
     /// stream capture before allocating, even for the empty sentinel.
     pub fn upload_f64(&self, values: &[f64]) -> tenferro_tensor::Result<DeviceBuffer> {
+        self.upload_vector(values)
+    }
+
+    /// Upload a complete FP32 vector with the same source lifetime and
+    /// stream capture rules as [`Self::upload_f64`].
+    pub fn upload_f32(&self, values: &[f32]) -> tenferro_tensor::Result<DeviceBuffer> {
         self.upload_vector(values)
     }
 
@@ -557,6 +575,17 @@ impl<'r, 's> RawExec<'r, 's> {
         len: usize,
     ) -> tenferro_tensor::Result<Vec<f64>> {
         self.download_full(buffer, len, DOWNLOAD_F64)
+    }
+
+    /// Read a complete nonempty FP32 vector from [`Self::alloc`] or
+    /// [`Self::upload_f32`]. Synchronization and capture restrictions
+    /// match [`Self::download_f64`].
+    pub fn download_f32(
+        &self,
+        buffer: &DeviceBuffer,
+        len: usize,
+    ) -> tenferro_tensor::Result<Vec<f32>> {
+        self.download_full(buffer, len, DOWNLOAD_F32)
     }
 
     /// Read a complete nonempty i32 vector from [`Self::alloc_i32`] or
@@ -822,105 +851,4 @@ where
         })
     })
     .ok_or_else(|| backend(label, "CUDA execution session required"))?
-}
-
-/// Alignment of arena entries (floats; 256 bytes, enough for vector loads
-/// and cuBLAS's preferred operand alignment).
-pub const ARENA_ALIGN: usize = 64;
-
-/// Round `floats` up to [`ARENA_ALIGN`].
-#[inline]
-pub fn align(floats: usize) -> usize {
-    floats.div_ceil(ARENA_ALIGN) * ARENA_ALIGN
-}
-
-/// Host staging of one weight arena: tensors are appended at aligned
-/// offsets, then uploaded as one device allocation ([`Self::upload`]).
-#[derive(Default)]
-pub struct ArenaBuilder {
-    data: Vec<f32>,
-}
-
-impl ArenaBuilder {
-    /// An empty builder.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Append `values` and return their float offset.
-    pub fn push(&mut self, values: &[f32]) -> usize {
-        let offset = self.data.len();
-        self.data.extend_from_slice(values);
-        self.data.resize(align(self.data.len()), 0.0);
-        offset
-    }
-
-    /// Append the transpose of column-major `(rows, cols)` `values` (i.e.
-    /// store it column-major as `(cols, rows)`) and return its offset.
-    pub fn push_transposed(&mut self, values: &[f32], rows: usize, cols: usize) -> usize {
-        debug_assert_eq!(values.len(), rows * cols);
-        use rayon::prelude::*;
-        let offset = self.data.len();
-        self.data.resize(offset + rows * cols, 0.0);
-        const BLOCK: usize = 64;
-        // Each task fills BLOCK destination columns (source rows r0..).
-        self.data[offset..]
-            .par_chunks_mut(cols * BLOCK)
-            .enumerate()
-            .for_each(|(block, dst)| {
-                let r0 = block * BLOCK;
-                let r1 = (r0 + BLOCK).min(rows);
-                for c0 in (0..cols).step_by(BLOCK) {
-                    for c in c0..(c0 + BLOCK).min(cols) {
-                        for r in r0..r1 {
-                            dst[c + cols * (r - r0)] = values[r + rows * c];
-                        }
-                    }
-                }
-            });
-        self.data.resize(align(self.data.len()), 0.0);
-        offset
-    }
-
-    /// Append parts given row-major `(inp, out_k)` (i.e. column-major
-    /// `(out_k, inp)`), stacked along the output axis into one column-major
-    /// `(sum out_k, inp)` matrix, and return its offset.
-    pub fn push_stacked(&mut self, parts: &[(&[f32], usize)], inp: usize) -> usize {
-        let offset = self.data.len();
-        let rows: usize = parts.iter().map(|(_, out)| out).sum();
-        self.data.reserve(rows * inp);
-        for i in 0..inp {
-            for (values, out) in parts {
-                debug_assert_eq!(values.len(), out * inp);
-                self.data.extend_from_slice(&values[i * out..(i + 1) * out]);
-            }
-        }
-        self.data.resize(align(self.data.len()), 0.0);
-        offset
-    }
-
-    /// The staged floats (aligned padding included).
-    pub fn into_vec(self) -> Vec<f32> {
-        self.data
-    }
-
-    /// Floats staged so far.
-    pub fn len(&self) -> usize {
-        self.data.len()
-    }
-
-    /// Whether nothing is staged.
-    pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
-    }
-
-    /// Allocate a device buffer and copy the staged data into it.
-    pub fn upload(self, exec: &RawExec<'_, '_>) -> tenferro_tensor::Result<DeviceBuffer> {
-        let buffer = exec.alloc(self.data.len())?;
-        let ptr = exec.ptr(&buffer)?;
-        // SAFETY: the buffer holds exactly `data.len()` ready host floats.
-        unsafe { exec.upload(ptr, &self.data)? };
-        exec.synchronize()?;
-        Ok(buffer)
-    }
 }

@@ -1315,7 +1315,6 @@ name = "tenferro-ext"
 version = "0.1.0"
 dependencies = [
  "cudarc",
- "rayon",
  "tenferro-gpu",
  "tenferro-tensor",
 ]

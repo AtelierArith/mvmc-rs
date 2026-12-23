@@ -4,11 +4,13 @@ use mvmc_gpu::{
     Backend, PfScalar, PlaneStatus,
 };
 use num_complex::Complex64;
-use tenferro_ext::raw_exec::{with_raw_exec, Arg};
+use tenferro_ext::raw_exec::{with_kernel_exec, with_raw_exec, Arg};
 use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
 
 #[path = "pfaffian_extreme_tests.rs"]
 mod extreme;
+#[path = "pfaffian_fp32_tests.rs"]
+mod fp32;
 #[path = "pfaffian_growth_tests.rs"]
 mod growth;
 #[path = "pfaffian_product_tests.rs"]
@@ -18,11 +20,51 @@ mod ratios;
 #[path = "pfaffian_refactor_tests.rs"]
 mod refactor_range;
 
+// The PTX entry point determines both the scalar width and the stride
+// of a complex element. Check the ABI before allocating a test batch.
+fn rebuild_geometry(kernel: &str, n: usize, lanes: usize) -> (usize, u32, u32) {
+    let (bytes, expected_lanes) = match kernel {
+        "pfinv_f32" => (4, 1),
+        "pfinv_c32" => (4, 2),
+        "pfinv_f64" | "pfinv_reference_f64" | "pfinv_f64_wide" => (8, 1),
+        "pfinv_c64" | "pfinv_reference_c64" | "pivot_probe" => (8, 2),
+        // The resident probe uses fixed storage for four complex rows.
+        "refactor_small" if matches!(n, 2 | 4) => (8, 2),
+        _ => panic!("unexpected rebuild kernel {kernel}"),
+    };
+    assert_eq!(lanes, expected_lanes, "{kernel}");
+    assert!((2..=super::MAX_N).contains(&n) && n.is_multiple_of(2));
+    let (mut nt, shared) = super::launch_geometry(n, bytes, lanes);
+    if kernel == "pfinv_f64_wide" {
+        // The optimized real path has 32 warp slots independent of nt.
+        assert!(n >= 128);
+        nt = 1024;
+    }
+    (bytes, nt, shared)
+}
+
 #[test]
 fn full_rebuild_geometry_keeps_panel_and_reference_within_shared_limit() {
+    for (kernel, n) in [
+        ("refactor_small", 2),
+        ("refactor_small", 4),
+        ("pivot_probe", 64),
+    ] {
+        assert_eq!(
+            rebuild_geometry(kernel, n, 2),
+            rebuild_geometry("pfinv_c64", n, 2)
+        );
+    }
     for n in (2..=super::MAX_N).step_by(2) {
-        for lanes in [1, 2] {
-            let (nt, shared) = super::launch_geometry(n, 8, lanes);
+        for (kernel, lanes) in [
+            ("pfinv_f32", 1),
+            ("pfinv_c32", 2),
+            ("pfinv_f64", 1),
+            ("pfinv_c64", 2),
+            ("pfinv_reference_f64", 1),
+            ("pfinv_reference_c64", 2),
+        ] {
+            let (bytes, nt, shared) = rebuild_geometry(kernel, n, lanes);
             assert_eq!(nt % 32, 0);
             // Include the static retry row bits, singleton partners and
             // room for the existing pivot/product reduction variables.
@@ -31,9 +73,19 @@ fn full_rebuild_geometry_keeps_panel_and_reference_within_shared_limit() {
                 shared as usize + reserved <= 48 * 1024,
                 "n={n} lanes={lanes} shared={shared}"
             );
-            if n >= 64 {
+            if kernel.ends_with("32") {
+                // Generic scratch holds n elements, one score and row per
+                // thread, then two i32 permutations of length n.
+                assert_eq!(bytes, 4);
+                assert_eq!(nt as usize, n.next_power_of_two().clamp(32, 256));
+                assert_eq!(shared as usize, 4 * n * lanes + 8 * nt as usize + 8 * n);
+            } else if n >= 64 {
                 assert!(shared as usize >= 20 * n * lanes + 4 * n);
             }
+        }
+        if n >= 128 {
+            let (_, _, shared) = rebuild_geometry("pfinv_f64", n, 1);
+            assert_eq!(rebuild_geometry("pfinv_f64_wide", n, 1), (8, 1024, shared));
         }
     }
 }
@@ -45,32 +97,35 @@ fn rebuild(
     n: usize,
     lanes: usize,
 ) -> (Vec<f64>, Vec<f64>, Vec<i32>) {
-    let count = input.len() / (n * n * lanes);
-    with_raw_exec(engine, "pfaffian.rebuild.probe", |exec| {
+    let (bytes, nt, shared) = rebuild_geometry(kernel, n, lanes);
+    let stride = n * n * lanes;
+    assert!(!input.is_empty() && input.len().is_multiple_of(stride));
+    let count = input.len() / stride;
+    with_kernel_exec(engine, "pfaffian.rebuild.probe", |exec| {
         let module = exec.module(crate::DEVICE_PTX, &[kernel])?;
-        let a = exec.alloc_f64(input.len())?;
-        let w = exec.alloc_f64(input.len())?;
-        let out = exec.alloc_f64(input.len())?;
-        let pf = exec.alloc_f64(count * lanes)?;
-        let status = exec.alloc_bytes(count * 4)?;
-        let mut host = (
-            vec![0.0; input.len()],
-            vec![0.0; count * lanes],
-            vec![0i32; count],
-        );
-        let (nt, shared) = super::launch_geometry(n, 8, lanes);
-        let nt = if kernel == "pfinv_f64_wide" {
-            // The optimized real path has 32 warp slots independent of nt.
-            assert!(lanes == 1 && n >= 128 && n.is_multiple_of(2));
-            1024
+        let a = if bytes == 4 {
+            let values: Vec<_> = input.iter().map(|&v| v as f32).collect();
+            exec.upload_f32(&values)?
         } else {
-            nt
+            exec.upload_f64(input)?
         };
+        let alloc = |len| {
+            if bytes == 4 {
+                exec.alloc(len)
+            } else {
+                exec.alloc_f64(len)
+            }
+        };
+        let w = alloc(input.len())?;
+        let out = alloc(input.len())?;
+        let pf = alloc(count * lanes)?;
+        let status = exec.alloc_i32(count)?;
+        // SAFETY: one block owns one complete plane of the checked element
+        // width, its equally sized scratch and inverse, one Pf and one INFO.
         unsafe {
-            exec.upload(exec.ptr(&a)?, input)?;
             exec.launch(
                 module.function(kernel)?,
-                (count as u32, 1, 1),
+                (u32::try_from(count).unwrap(), 1, 1),
                 nt,
                 shared,
                 &[
@@ -82,11 +137,20 @@ fn rebuild(
                     Arg::I(n as i32),
                 ],
             )?;
-            exec.download(&mut host.0, exec.ptr(&out)?)?;
-            exec.download(&mut host.1, exec.ptr(&pf)?)?;
-            exec.download(&mut host.2, exec.ptr(&status)?)?;
         }
-        Ok(host)
+        let read = |buffer, len| {
+            if bytes == 4 {
+                let values = exec.download_f32(buffer, len)?;
+                Ok(values.into_iter().map(f64::from).collect())
+            } else {
+                exec.download_f64(buffer, len)
+            }
+        };
+        Ok((
+            read(&out, input.len())?,
+            read(&pf, count * lanes)?,
+            exec.download_i32(&status, count)?,
+        ))
     })
     .unwrap()
 }
