@@ -557,6 +557,101 @@ fn interval_bounds_reject_inputs_before_submitting_any_transfers() {
 }
 
 #[test]
+#[ignore = "requires CUDA for whole-tensor and single-column Pfaffian reads"]
+fn interval_pf_download_traffic_and_latency() {
+    let device = cuda_devices().unwrap()[0].id();
+    let mut engine = CudaEngine::open(device).unwrap();
+    let mut foreign = CudaEngine::open(device).unwrap();
+    let (g, h) = bounds_fixture();
+    const NQP: usize = 8; // Same projection count as the L128 interval benchmark.
+    let values = std::array::from_fn::<_, { 2 * NQP }, _>(|i| i as f64 - 7.25);
+    for complex in [false, true] {
+        let n = NQP * (1 + usize::from(complex));
+        let pf = &values[..n];
+        let bytes = std::mem::size_of_val(pf);
+        // Read the same payload via a nonzero column and a complete tensor.
+        // The first column of the two-walker group stays zero.
+        let samples = [2, 1].map(|walkers| {
+            let geom = IntervalGeometry {
+                walkers,
+                nqp: NQP,
+                ..g
+            };
+            let host = IntervalHost {
+                ele: &h.ele[..walkers * g.n],
+                inv: &[],
+                pf: &[],
+                slater: &[1.; 32 * NQP][..16 * n],
+                weights: &[1.; 2 * NQP][..n],
+                ..h
+            };
+            let s =
+                IntervalSampler::prepare_for_rebuild(&mut engine, geom, &host, 0, complex, false)
+                    .unwrap();
+            assert_eq!(s.pf.byte_len(), walkers * bytes);
+            let w = walkers - 1;
+            s.upload_walker(&mut engine, w, &[1, 0], &[7.; 8 * NQP][..4 * n], pf, 0, 0.)
+                .unwrap();
+            let before = raw_exec_counters();
+            assert!(s.download_pf(&mut engine, walkers).is_err());
+            assert!(s.download_pf(&mut engine, usize::MAX).is_err());
+            assert_eq!(raw_exec_counters(), before);
+            assert!(s.download_pf(&mut foreign, w).is_err());
+            assert_eq!(
+                raw_exec_counters() - before,
+                RawExecCounters {
+                    scopes: 1,
+                    synchronizations: 1,
+                    ..Default::default()
+                }
+            );
+            (s, w)
+        });
+        let expected = |reps| RawExecCounters {
+            scopes: reps,
+            download_calls: reps,
+            download_bytes: reps * bytes as u64,
+            synchronizations: 2 * reps,
+            ..Default::default()
+        };
+        engine.runtime().clear_pinned_staging();
+        for (s, w) in &samples {
+            let before = raw_exec_counters();
+            assert_eq!(s.download_pf(&mut engine, *w).unwrap(), pf);
+            assert_eq!(raw_exec_counters() - before, expected(1));
+            // Only the full read goes through Session::download_tensor.
+            let pinned = engine.runtime().pinned_staging_stats();
+            assert_eq!(
+                pinned.retained_bytes,
+                if s.geom.walkers == 1 { bytes } else { 0 }
+            );
+        }
+
+        const REPS: u64 = 16;
+        let allocations = engine.runtime().pinned_staging_allocations();
+        let mut timings = [Vec::new(), Vec::new()];
+        for pair in 0..12 {
+            for mode in [pair % 2, 1 - pair % 2] {
+                let (s, w) = &samples[mode];
+                let before = raw_exec_counters();
+                let start = std::time::Instant::now();
+                for _ in 0..REPS {
+                    std::hint::black_box(s.download_pf(&mut engine, *w).unwrap());
+                }
+                timings[mode].push(start.elapsed().as_nanos() / u128::from(REPS));
+                assert_eq!(raw_exec_counters() - before, expected(REPS));
+            }
+        }
+        assert_eq!(engine.runtime().pinned_staging_allocations(), allocations);
+        let [raw, typed] = timings;
+        eprintln!(
+            "interval.pf complex={complex} raw_ns={raw:?} typed_ns={typed:?} reps={REPS} {:?}",
+            expected(1)
+        );
+    }
+}
+
+#[test]
 #[ignore = "requires CUDA"]
 fn interval_complex_walker_transfer_preserves_the_first_slot() {
     let b = &mut CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
