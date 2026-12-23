@@ -22,6 +22,7 @@ pub trait BlasScalar:
     + core::ops::MulAssign
     + core::ops::Div<Output = Self>
     + crate::pfaffian::PfafOne
+    + crate::range::ScaleScalar
     + BlasKernels
 {
     /// Check individual components without squaring or summing them.

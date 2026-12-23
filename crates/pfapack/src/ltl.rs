@@ -112,8 +112,9 @@ fn skpfa_upper<T: UpperRank2Kernel>(a: &mut SqMat<'_, T>, pivots: &mut [PivotInd
     // dskpfa.f:170 and zskpfa.f:179 apply the permutation sign immediately
     // after each paired factor. Only the first row of a pair can be swapped.
     let mut pf = T::pfaf_one();
+    let mut scale = crate::range::PivotScale::default();
     for i in (0..a.n()).step_by(2) {
-        pf *= a.get(i, i + 1);
+        pf = scale.multiply(pf, a.get(i, i + 1), i + 2 == a.n());
         if pivots[i].0 as usize != i + 1 {
             pf = -pf;
         }

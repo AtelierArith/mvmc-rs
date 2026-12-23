@@ -68,10 +68,11 @@ where
     }
 
     let mut pf = T::pfaf_one();
+    let mut scale = crate::range::PivotScale::default();
     // Julia: for i in 1:2:(n-1); pfaff *= A[i, i+1]
     let mut i = 0usize;
     while i + 1 < n {
-        pf *= a.get(i, i + 1);
+        pf = scale.multiply(pf, a.get(i, i + 1), i + 3 >= n);
         i += 2;
     }
 

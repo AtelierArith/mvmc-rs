@@ -57,6 +57,7 @@ where
     }
 
     let mut pf = T::pfaf_one();
+    let mut scale = crate::range::PivotScale::default();
     let mut tau_buf = Vec::<T>::with_capacity(n);
     let mut y_buf = Vec::<T>::with_capacity(n);
 
@@ -76,6 +77,19 @@ where
             if v > max_abs2 {
                 max_abs2 = v;
                 max_idx = i;
+            }
+        }
+        // A permutation can put zero ahead of a 2^-800 pivot. If all
+        // squared scores vanish, compare the unsquared magnitudes once.
+        if max_abs2 == 0. {
+            let mut best = 0.;
+            for i in i_piv_row_start..n {
+                let [re, im] = a.get(i, i_piv_col).scale_components();
+                let score = re.hypot(im);
+                if score > best {
+                    best = score;
+                    max_idx = i;
+                }
             }
         }
 
@@ -101,6 +115,7 @@ where
         if !is_nz(pivot) {
             return T::pfaf_zero();
         }
+        pf = scale.multiply(pf, pivot, k + 2 == n);
 
         // Julia: if k2 + 1 <= n -> form tau and do the rank-2 update.
         //
@@ -111,8 +126,7 @@ where
         //   - Asub += outer(tau, y) - outer(y, tau)
         if i_piv_row_start + 1 < n {
             let start = i_piv_row_start + 1; // first row/col of the trailing submatrix
-            pf *= pivot;
-            let inv = T::pfaf_one() / pivot;
+            let mut inv = T::pfaf_one() / pivot;
 
             // Skew-symmetric rank-2 update of the trailing submatrix:
             //   Asub += inv * (tau yᵀ − y tauᵀ)
@@ -133,6 +147,15 @@ where
                 tau_buf.push(a.get(i_piv_col, start + r));
                 y_buf.push(a.get(start + r, i_piv_row_start));
             }
+            // A finite complex pivot can have a squared norm of zero
+            // or infinity. Divide the bounded column directly in that
+            // case, as in the upper factorization (#1438, #1462).
+            if (!inv.finite() || !is_nz(inv)) && pivot.finite() {
+                for x in &mut tau_buf {
+                    *x = x.julia_div(pivot);
+                }
+                inv = T::pfaf_one();
+            }
             backend::skr2_neg_vec::<T>(
                 a.as_mut_slice(),
                 lda,
@@ -143,9 +166,6 @@ where
                 &mut tau_buf,
                 &mut y_buf,
             );
-        } else {
-            // Julia: last iteration -- just multiply by the off-diagonal.
-            pf *= pivot;
         }
 
         k += 2;

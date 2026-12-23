@@ -886,6 +886,30 @@ including subnormals. Test a second nonzero in the input row to ensure
 that small genuine cofactors survive. The identity holds for either
 sign of the inverse and for complex skew symmetry without conjugation.
 
+### Intermediate Pfaffian products (#1462)
+
+For a skew tridiagonal matrix the even-indexed upper off-diagonal entries
+form the unique matching. With three such entries
+`2^(800s), 2^(400s), 2^(-400s)` for `s = ±1`, the Pfaffian is `2^(800s)`.
+The product of the first two entries would be zero or infinity in binary64.
+Reversing the three pairs changes the intermediate range while preserving
+the final value. The [C reproducer](https://github.com/tmisawa/Julia-mVMC/issues/154)
+covers both orientations.
+
+For the ordered products, keep the solver's multiply order and permutation
+signs. When a nonzero component becomes subnormal or loses range, carry
+its exponent independently. A single exponent shared between the real and
+imaginary components could erase a finite term. Exercise true overflow,
+exact zero and rotations by `i` separately.
+
+The colmat combined solver can also return a finite but inaccurate product.
+For pairs `3 × 2^-800, 2^275, 2^-275` followed by ones, multiplying the
+first and third values before the second rounds 1.5 minimum subnormal
+units to two. The result becomes `4 × 2^-800`. An inverse residual cannot
+detect this. Where the support uniquely determines the pairs and the
+exponents permit range loss, check the product against that matching.
+Preserve the backend's ordinary dense solve and zero-separator policy.
+
 ### Resident sampler refactorization (#1455)
 
 The CUDA sampler can rebuild an invalid plane inside a thread block. On
