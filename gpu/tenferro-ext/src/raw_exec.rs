@@ -118,6 +118,13 @@ fn driver_error(
     }
 }
 
+fn current_context() -> tenferro_tensor::Result<driver_sys::CUcontext> {
+    const OP: &str = "tenferro-ext::raw_exec::cuCtxGetCurrent";
+    driver::ctx::get_current()
+        .map_err(|error| driver_error(OP, error, None))?
+        .ok_or_else(|| Error::runtime_state(OP, "no current CUDA context"))
+}
+
 /// Resident tensor storage with the logical byte length seen by kernels.
 pub struct DeviceBuffer {
     storage: Tensor,
@@ -676,18 +683,13 @@ where
             } else {
                 None
             };
-            let mut context = std::ptr::null_mut();
-            // SAFETY: the provider has entered the captured stream's context.
-            unsafe { driver_sys::cuCtxGetCurrent(&mut context).result() }.map_err(|error| {
-                driver_error("tenferro-ext::raw_exec::cuCtxGetCurrent", error, None)
-            })?;
             let mut exec = RawExec {
                 raw,
                 uploads: Default::default(),
                 modules: RefCell::new(Vec::new()),
                 pending_kernels: Cell::new(false),
                 identity,
-                context,
+                context: current_context()?,
                 runtime: &runtime,
                 stream,
                 blas,

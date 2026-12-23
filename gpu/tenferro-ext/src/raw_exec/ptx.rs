@@ -12,9 +12,22 @@ use cudarc::driver::{result as driver, sys};
 use tenferro_gpu::cuda::{raw::CudaResourceGuard, CudaRuntime, CudaRuntimeIdentity};
 use tenferro_tensor::{Error, Result};
 
-use super::{backend, driver_error, Arg, RawExec};
+use super::{backend, current_context, driver_error, Arg, RawExec};
 
 const MODULE: &str = "RawExec::module";
+
+// A nested session on another device temporarily changes the calling
+// thread's context. Tenferro holds the runtime's non-reentrant submission
+// lock here, so with_current_context cannot reactivate the outer session.
+fn require_current(owner: sys::CUcontext, op: &'static str) -> Result<()> {
+    if current_context()? != owner {
+        return Err(Error::runtime_state(
+            op,
+            "the PTX owner's CUDA context is not current",
+        ));
+    }
+    Ok(())
+}
 
 /// CUDA driver attributes of the compiled function on this device. Static
 /// shared bytes are additional to the dynamic bytes specified at launch.
@@ -50,6 +63,7 @@ pub struct ModuleCacheStats {
 /// ```
 pub struct RawModule<'s> {
     runtime: CudaRuntimeIdentity,
+    context: sys::CUcontext,
     functions: Functions,
     // Module use is restricted to the raw scope and its submitting thread.
     _scope: PhantomData<(&'s (), *const ())>,
@@ -85,6 +99,7 @@ impl Function<'_, '_> {
     /// opt into a larger dynamic shared-memory allocation.
     pub fn attributes(&self) -> Result<FunctionAttributes> {
         use sys::CUfunction_attribute_enum::*;
+        require_current(self.module.context, "cuFuncGetAttribute")?;
         let get = |attribute| {
             // SAFETY: this function borrows a live handle on its owning session.
             let value = unsafe { driver::function::get_function_attribute(self.handle, attribute) }
@@ -132,13 +147,14 @@ fn image_data(ptx: &str) -> Result<CString> {
 }
 
 impl Image {
-    fn exports(&mut self, kernels: &[&str]) -> Result<Functions> {
+    fn exports(&mut self, kernels: &[&str], context: sys::CUcontext) -> Result<Functions> {
         let mut selected = Functions::with_capacity(kernels.len());
         for &kernel in kernels {
             if let Some((name, &function)) = self.functions.get_key_value(kernel) {
                 selected.insert(Arc::clone(name), function);
                 continue;
             }
+            require_current(context, MODULE)?;
             let symbol = CString::new(kernel)
                 .map_err(|_| Error::invalid_argument(MODULE, "kernels", "invalid kernel name"))?;
             // SAFETY: this engine owns the loaded image and has activated its context.
@@ -180,6 +196,7 @@ impl ModuleCache {
     fn image<'a>(
         &mut self,
         ptx: &'a str,
+        context: sys::CUcontext,
         retain: impl FnOnce(&'a str) -> Cow<'static, str>,
     ) -> Result<&mut Image> {
         // Production uses a fixed set of static images. Compare their addresses
@@ -192,6 +209,7 @@ impl ModuleCache {
             self.hits += 1;
             return Ok(&mut self.images[index]);
         }
+        require_current(context, MODULE)?;
         let data = image_data(ptx)?;
         let ptx = retain(ptx);
         // SAFETY: the driver reads the NUL-terminated image synchronously
@@ -298,10 +316,13 @@ impl<'s> RawExec<'_, 's> {
     ) -> Result<RawModule<'s>> {
         validate_kernels(kernels)?;
         let mut cache = self.module_cache()?;
-        let functions = cache.image(ptx, retain)?.exports(kernels)?;
+        let functions = cache
+            .image(ptx, self.context, retain)?
+            .exports(kernels, self.context)?;
         Ok(RawModule {
             functions,
             runtime: self.identity.clone(),
+            context: self.context,
             _scope: PhantomData,
         })
     }
@@ -310,6 +331,7 @@ impl<'s> RawExec<'_, 's> {
     /// the requested entry points. Equal PTX bytes share one loaded image
     /// until the engine clears its vendor resources. Contraction and target
     /// architecture are encoded in the PTX by the device build.
+    /// A new image or symbol requires the owning context to be current.
     pub fn module(&self, ptx: &str, kernels: &[&str]) -> Result<RawModule<'s>> {
         self.resolve(ptx, kernels, |source| Cow::Owned(source.to_owned()))
     }
@@ -351,7 +373,8 @@ impl<'s> RawExec<'_, 's> {
     ///
     /// `args` must match the kernel's parameter list and every address must
     /// stay valid and in range until the stream completes. The raw session
-    /// must have exclusive stream access. Graph capture is unsupported.
+    /// must have exclusive stream access and its context must be current.
+    /// Graph capture is unsupported.
     pub unsafe fn launch(
         &self,
         function: Function<'_, '_>,
