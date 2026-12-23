@@ -98,11 +98,11 @@ The CLI parses the Expert input once per rank. Mode validation, communicator sel
 > - Rust: `run_cli` — `crates/mvmc-cli/src/lib.rs:177`
 > - Rust: `parse_c_int` — `crates/mvmc-cli/src/lib.rs:149`
 > - Rust: `select_calculation` — `crates/mvmc-cli/src/lib.rs:1094`
-> - Rust: `run_para_opt` — `crates/mvmc-core/src/run.rs:436`
+> - Rust: `run_para_opt` — `crates/mvmc-core/src/run.rs:592`
 > - Rust: `run_physcal` — `crates/mvmc-cli/src/lib.rs:1109`
-> - Rust: `prepare_phys_cal` — `crates/mvmc-core/src/run.rs:426`
+> - Rust: `prepare_phys_cal` — `crates/mvmc-core/src/run.rs:541`
 > - Rust: `output_data` — `crates/mvmc-core/src/io.rs:142`
-> - Rust: `run_para_opt_from_namelist` — `crates/mvmc-core/src/run.rs:1548`
+> - Rust: `run_para_opt_from_namelist` — `crates/mvmc-core/src/run.rs:1955`
 > - C: `initMultiDefMode` — `extern/mVMC-1.4.0/src/mVMC/vmcmain.c:737`
 > - Rust: `init_multi_def` — `crates/mvmc-cli/src/lib.rs:1001`
 > - Rust: `group_of_rank` — `crates/mvmc-core/src/multidef.rs:16`
@@ -150,8 +150,8 @@ configuration arrays (`ele_idx.txt`, `ele_cfg.txt`, `ele_num.txt`, `ele_proj_cnt
 > **Implementation**
 > - C: `VMCPhysCal` — `extern/mVMC-1.4.0/src/mVMC/vmcmain.c:533`
 > - C: `InitFilePhysCal` — `extern/mVMC-1.4.0/src/mVMC/initfile.c:77`
-> - Rust: `prepare_phys_cal_from_namelist` — `crates/mvmc-core/src/run.rs:451`
-> - Rust: `vmc_phys_cal_in_place_timed` — `crates/mvmc-core/src/run.rs:710`
+> - Rust: `prepare_phys_cal_from_namelist` — `crates/mvmc-core/src/run.rs:618`
+> - Rust: `vmc_phys_cal_in_place_timed` — `crates/mvmc-core/src/run.rs:886`
 > - Rust: `read_opt_para_file` — `crates/mvmc-core/src/initial_params.rs:102`
 > - Parity: `vmc_phys_cal_in_place_timed` forces `vmc_calc_mode = 1` on its working copy (`run.rs:763`), as C's PhysCal branch implies.
 
@@ -243,13 +243,13 @@ All ranks must agree on `OptimizationOptions::skip_sr`. A mismatch stops the run
 > - Rust: `MpiContext::split_groups` — `crates/mvmc-core/src/mpi.rs:154`
 > - Rust: `MpiContext::initialize` — `crates/mvmc-core/src/mpi.rs:70`
 > - Rust: `Reducer::is_output_root` — `crates/mvmc-core/src/reducer.rs:168`
-> - Rust: `RunConfig` — `crates/mvmc-core/src/run.rs:1897`
-> - Rust: `OptimizationOptions` — `crates/mvmc-core/src/run.rs:1511`
+> - Rust: `RunConfig` — `crates/mvmc-core/src/run.rs:1914`
+> - Rust: `OptimizationOptions` — `crates/mvmc-core/src/run.rs:1528`
 > - Rust: `assign_group` — `crates/mvmc-core/src/parallel.rs:67`
 > - Rust: `partition_range` — `crates/mvmc-core/src/parallel.rs:88`
 > - Rust: `validate_sr_controls` — `crates/mvmc-core/src/validation.rs:11`
-> - Rust: `run_para_opt_from_namelist_with_reducer` — `crates/mvmc-core/src/run.rs:1561`
-> - Rust: `reduce_accumulators` — `crates/mvmc-core/src/run.rs:1821`
+> - Rust: `run_para_opt_from_namelist_with_reducer` — `crates/mvmc-core/src/run.rs:1967`
+> - Rust: `reduce_accumulators` — `crates/mvmc-core/src/run.rs:2279`
 > - Parity: communicator widths follow `vmcmain.c:239-256` (`NSplitSize` is the communicator *width*, not the number of chains); sample ranges follow `SplitLoop`; the C Green-function reduction goes to rank 0 only whereas Rust reduces the accumulators with an all-reduce and lets the root write, which yields the same file contents.
 
 ## 8.5 Environment variables

@@ -93,11 +93,11 @@ CLI は各 MPI ランクで Expert 入力を一度だけ解析します。計算
 > - Rust: `run_cli` — `crates/mvmc-cli/src/lib.rs:177`
 > - Rust: `parse_c_int` — `crates/mvmc-cli/src/lib.rs:149`
 > - Rust: `select_calculation` — `crates/mvmc-cli/src/lib.rs:1094`
-> - Rust: `run_para_opt` — `crates/mvmc-core/src/run.rs:436`
+> - Rust: `run_para_opt` — `crates/mvmc-core/src/run.rs:592`
 > - Rust: `run_physcal` — `crates/mvmc-cli/src/lib.rs:1109`
-> - Rust: `prepare_phys_cal` — `crates/mvmc-core/src/run.rs:426`
+> - Rust: `prepare_phys_cal` — `crates/mvmc-core/src/run.rs:541`
 > - Rust: `output_data` — `crates/mvmc-core/src/io.rs:142`
-> - Rust: `run_para_opt_from_namelist` — `crates/mvmc-core/src/run.rs:1548`
+> - Rust: `run_para_opt_from_namelist` — `crates/mvmc-core/src/run.rs:1955`
 > - C: `initMultiDefMode` — `extern/mVMC-1.4.0/src/mVMC/vmcmain.c:737`
 > - Rust: `init_multi_def` — `crates/mvmc-cli/src/lib.rs:1001`
 > - Rust: `group_of_rank` — `crates/mvmc-core/src/multidef.rs:16`
@@ -145,8 +145,8 @@ mvmc namelist.def zqp_opt.dat --out-dir phys    # --physcal zqp_opt.dat と同�
 > **実装**
 > - C: `VMCPhysCal` — `extern/mVMC-1.4.0/src/mVMC/vmcmain.c:533`
 > - C: `InitFilePhysCal` — `extern/mVMC-1.4.0/src/mVMC/initfile.c:77`
-> - Rust: `prepare_phys_cal_from_namelist` — `crates/mvmc-core/src/run.rs:451`
-> - Rust: `vmc_phys_cal_in_place_timed` — `crates/mvmc-core/src/run.rs:710`
+> - Rust: `prepare_phys_cal_from_namelist` — `crates/mvmc-core/src/run.rs:618`
+> - Rust: `vmc_phys_cal_in_place_timed` — `crates/mvmc-core/src/run.rs:886`
 > - Rust: `read_opt_para_file` — `crates/mvmc-core/src/initial_params.rs:102`
 > - 整合性: `vmc_phys_cal_in_place_timed` は、C の PhysCal 分岐が暗黙に行うとおり、作業用コピー上で `vmc_calc_mode = 1` を強制します(`run.rs:763`)。
 
@@ -232,13 +232,13 @@ Rust API ではランクごとに `RunConfig::output_dir` を指定でき、各�
 > - Rust: `MpiContext::split_groups` — `crates/mvmc-core/src/mpi.rs:154`
 > - Rust: `MpiContext::initialize` — `crates/mvmc-core/src/mpi.rs:70`
 > - Rust: `Reducer::is_output_root` — `crates/mvmc-core/src/reducer.rs:168`
-> - Rust: `RunConfig` — `crates/mvmc-core/src/run.rs:1897`
-> - Rust: `OptimizationOptions` — `crates/mvmc-core/src/run.rs:1511`
+> - Rust: `RunConfig` — `crates/mvmc-core/src/run.rs:1914`
+> - Rust: `OptimizationOptions` — `crates/mvmc-core/src/run.rs:1528`
 > - Rust: `assign_group` — `crates/mvmc-core/src/parallel.rs:67`
 > - Rust: `partition_range` — `crates/mvmc-core/src/parallel.rs:88`
 > - Rust: `validate_sr_controls` — `crates/mvmc-core/src/validation.rs:11`
-> - Rust: `run_para_opt_from_namelist_with_reducer` — `crates/mvmc-core/src/run.rs:1561`
-> - Rust: `reduce_accumulators` — `crates/mvmc-core/src/run.rs:1821`
+> - Rust: `run_para_opt_from_namelist_with_reducer` — `crates/mvmc-core/src/run.rs:1967`
+> - Rust: `reduce_accumulators` — `crates/mvmc-core/src/run.rs:2279`
 > - 整合性: コミュニケータの幅は `vmcmain.c:239-256` に従います(`NSplitSize` はコミュニケータの*幅*であり、連鎖の本数ではありません)。サンプルの範囲は `SplitLoop` に従います。C のグリーン関数のリダクションはランク 0 のみに集約されますが、Rust は累積量を all-reduce でリダクションしてルートが書き出すため、ファイルの内容は同じになります。
 
 ## 8.5 環境変数

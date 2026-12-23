@@ -29,6 +29,8 @@ while [[ $# -gt 0 ]]; do
             {"ignored":true},
           "run::mpi_runtime_tests::skip_sr_mismatch_stops_before_sampling":
             {"ignored":($scenario != "unignored_skip_sr")},
+          "run::mpi_runtime_tests::nsteps_mismatch_stops_before_sampling":
+            {"ignored":($scenario != "unignored_nsteps")},
           "threading::tests::saved_sample_team_child": {"ignored":true}
         } }
       | if $scenario == "missing_case" then
@@ -80,13 +82,14 @@ reject_inventory missing_case "missing ignored MPI test: run::sr_output_tests::b
 reject_inventory unignored "missing ignored MPI test: run::mpi_runtime_tests::cg_callback_rejects"
 reject_inventory missing_path_case "missing ignored MPI test: run::mpi_runtime_tests::mixed_output_directories"
 reject_inventory unignored_skip_sr "missing ignored MPI test: run::mpi_runtime_tests::skip_sr_mismatch"
+reject_inventory unignored_nsteps "missing ignored MPI test: run::mpi_runtime_tests::nsteps_mismatch"
 
-# Only the five named tests are MPI programs in this library fixture.
+# Only the six named tests are MPI programs in this library fixture.
 PATH="$scratch:$PATH" MPIEXEC="$scratch/mpi launcher" FAKE_INVENTORY=valid \
   MVMC_MIN_MPI_GATE_CELLS=1 scripts/run_explicit_mpi_gates.sh "$scratch/valid" \
   > "$scratch/valid.log" 2>&1
 for ranks in 2 4; do
-  [[ $(grep -c "^-n $ranks .* --exact run::" "$FAKE_LAUNCHES") == 5 ]]
+  [[ $(grep -c "^-n $ranks .* --exact run::" "$FAKE_LAUNCHES") == 6 ]]
 done
 if grep -q saved_sample_team_child "$FAKE_LAUNCHES"; then
   echo "launched an unrelated library helper under MPI" >&2

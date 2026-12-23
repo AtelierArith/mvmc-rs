@@ -136,7 +136,7 @@ $\mathrm{OO}$ に $d^2$ 個、$\mathrm{HO}$ に $d$ 個の要素を必要とし�
 > - Rust: `with_storage` — `crates/mvmc-core/src/state.rs:478`
 > - Rust: `weight_average_sr_opt` — `crates/mvmc-core/src/average.rs:46`
 > - Rust: `weight_average_sr_opt_real` — `crates/mvmc-core/src/average.rs:63`
-> - Rust: `reduce_accumulators` — `crates/mvmc-core/src/run.rs:2161`
+> - Rust: `reduce_accumulators` — `crates/mvmc-core/src/run.rs:2279`
 > - 整合性: C 1.5.0 の `setmemory.c` と `average.c` に合わせ、CG の累積配列を線形サイズで確保します。再重み付け時、第一モーメントには定数成分に保存した $\sqrt{w_s}$ をもう一度掛けます。無効なサンプルの列はゼロのままです。
 
 ## 5.4 共役勾配法ソルバー(`NSRCG = 1`)
@@ -228,9 +228,9 @@ C 1.5.0 と同様、CG には `NSplitSize = 1` と非負の `DSROptStepDt` が�
 > - C: `VMCParaOpt` — `extern/mVMC-1.4.0/src/mVMC/vmcmain.c:333`
 > - C: `StoreOptData` — `extern/mVMC-1.4.0/src/mVMC/avevar.c:82`
 > - C: `OutputOptData` — `extern/mVMC-1.4.0/src/mVMC/avevar.c:94`
-> - Rust: `vmc_para_opt_timed` — `crates/mvmc-core/src/run.rs:1170`
-> - Rust: `vmc_para_opt` — `crates/mvmc-core/src/run.rs:1149`
-> - Rust: `run_para_opt_from_namelist` — `crates/mvmc-core/src/run.rs:1548`
+> - Rust: `vmc_para_opt_timed` — `crates/mvmc-core/src/run.rs:1571`
+> - Rust: `vmc_para_opt` — `crates/mvmc-core/src/run.rs:1550`
+> - Rust: `run_para_opt_from_namelist` — `crates/mvmc-core/src/run.rs:1955`
 > - Rust: `store_opt_data` — `crates/mvmc-core/src/io.rs:21`
 > - Rust: `output_opt_data` — `crates/mvmc-core/src/io.rs:616`
 > - 整合性: ウィンドウは `step >= NSROptItrStep - NSROptItrSmp` です。Rust は `NSROptItrSmp > NSROptItrStep` を事前に拒否します("nsteps must be >= nsmp"、`validate_optimization_window`、`run.rs:1638`)。標準偏差の式は、どちらも `creal(data*conj(data))` の `sqrt(var/(n-1))` です。コマンドラインの `--nsteps`/`--nsmp` による上書きは、ウィンドウについて `NSROptItrStep`/`NSROptItrSmp` を変更します。

@@ -1,4 +1,4 @@
-//! Live protocol gates. Launch this exact ignored test on 2 and 4 MPI ranks.
+//! Live protocol gates. Launch each ignored test separately on 2 and 4 MPI ranks.
 //! Synthetic sampling/SR faults test agreement boundaries, not kernel parity.
 
 use super::*;
@@ -54,6 +54,99 @@ fn mixed_output_directories_preserve_rank_local_paths() {
                 "optimization output directory failed on another MPI rank"
             );
         }
+    }
+}
+
+#[test]
+#[ignore = "requires an explicit 2/4-rank MPI launch with a timeout"]
+fn nsteps_mismatch_stops_before_sampling() {
+    let world = crate::mpi::MpiContext::initialize().unwrap();
+    assert!(matches!(world.world_size(), 2 | 4));
+    let group = world.split_groups(2).unwrap();
+    let namelist = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/stdface/KondoChain/expected/namelist.def");
+    let last = world.rank() + 1 == world.world_size();
+    for (reducer, width) in [(&world as &dyn Reducer, 1), (&group as &dyn Reducer, 2)] {
+        // Both schedules pass local validation. At four ranks an agreement
+        // confined to a single sampling group would miss the second case.
+        let dir = fresh_output_directory().unwrap();
+        for short_ranks in 1..=world.world_size() / 2 {
+            let mut input = ExpertInput::parse(&namelist, false).unwrap();
+            input.data.modpara.nsplit_size = width;
+            input.data.modpara.nvmc_sample = 8;
+            let config = RunConfig {
+                output_dir: Some(dir.clone()),
+                initial_def: InitialDef::None,
+                seed: Some(2),
+                nsmp: Some(1),
+                ..RunConfig::new(if world.rank() < short_ranks { 1 } else { 2 }, "real")
+            };
+            let result = input.run_para_opt(config, reducer);
+            assert!(!reducer.any_failure(result.is_ok()), "{result:?}");
+            let error = result.unwrap_err();
+            assert!(error.contains("nsteps"), "{error}");
+            assert!(fs::read_dir(&dir).unwrap().next().is_none());
+        }
+
+        // Check direct callers too. Include a one-unit difference above
+        // binary64 precision and a rank exactly at the mean for four ranks.
+        let centered = if world.is_root() {
+            1
+        } else if last {
+            3
+        } else {
+            2
+        };
+        for (steps, invalid) in [
+            (i64::MAX - i64::from(last), false),
+            (1 + (i64::from(last) << 16), false),
+            (1 + (i64::from(last) << 32), false),
+            (1 + (i64::from(last) << 62), false),
+            (centered, false),
+            (if last { 1 } else { 2 }, true),
+        ] {
+            let (mut data, mut rng) = callback_tests::kondo_callback_input();
+            data.modpara.nsplit_size = width;
+            data.modpara.nsr_opt_itr_step = steps;
+            data.modpara.nsr_opt_itr_smp = if invalid { 2 } else { 1 };
+            let mut state = state_from_data(&data).unwrap();
+            let before = crate::sync::pack_variational_parameters(&data);
+            let initial_rng = (rng.state_snapshot(), rng.words_consumed());
+            let calls = Cell::new(0);
+            let mut callback = |_, _: &mut ExpertModeData, _, _| {
+                calls.set(calls.get() + 1);
+                Ok(())
+            };
+            let result = vmc_para_opt_timed(
+                &mut data,
+                &mut state,
+                &mut rng,
+                Some(&dir),
+                reducer,
+                OptimizationOptions {
+                    callback: Some(&mut callback),
+                    ..Default::default()
+                },
+                &mut CTimer::<true>::new(),
+            );
+            let mut totals = [i64::from(result.is_err()), calls.get()];
+            reducer.allreduce_sum_i64(&mut totals);
+            assert_eq!(totals, [world.world_size() as i64, 0]);
+            let error = result.unwrap_err();
+            if invalid {
+                assert!(
+                    error.contains(if last { "nsmp" } else { "another MPI rank" }),
+                    "{error}"
+                );
+            } else {
+                assert!(error.contains("nsteps"), "{error}");
+            }
+            assert_eq!((rng.state_snapshot(), rng.words_consumed()), initial_rng);
+            assert_eq!(crate::sync::pack_variational_parameters(&data), before);
+            assert!(state.opt_data.is_empty());
+            assert!(fs::read_dir(&dir).unwrap().next().is_none());
+        }
+        fs::remove_dir(dir).unwrap();
     }
 }
 
