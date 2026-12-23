@@ -69,6 +69,22 @@ On Linux x86_64, Xeon E5-2699 v3, GCC and GNU Fortran 13.3.0, OpenBLAS
 | 2⁻⁵² + i·2⁻⁵³ | −2⁻⁵² | −2⁻⁵² − i·2⁻⁵³ |
 | 0 | 0 | 0 |
 
+## Normal complex pivot (#1475)
+
+The same command also checks both complex children with p = 5+19i
+and p = 19+5i. Change the old entry A23 to −1, so B01 becomes 1.
+The new upper entries (03,12,15,24,45) of the six-row child are
+(1,−p,p,1−δ,1). Expanding the spectator pair gives −p + p(1−δ) = −δp.
+The old Pfaffian and the three-move sign remain −1. The first interchange
+puts p at (4,5), which exercises the same
+[ZSKTF2 quotient](../pfaffian_zskr2/README.md#normal-complex-pivot-1475)
+as the four-row probe.
+
+With δ = 0 the child must be zero. With δ = 2⁻²⁴ allow eight binary64
+epsilons relative to δp for the final product and signs. Both optimization
+levels passed on the GNU/Linux host above. The Rust Green function test
+checks the conjugated ratio `conj(δp)` for normal and explicit spins.
+
 ## Overflowing reciprocal in the nonzero-column case (#1438)
 
 The [standalone reproducer](https://github.com/tmisawa/Julia-mVMC/issues/147)

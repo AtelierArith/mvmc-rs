@@ -98,6 +98,39 @@ amplifies the relative error in both the Pfaffian and the inverse
 cofactor to about `2^-31`. The Rust regression checks the analytical
 result on GNU/Linux. Other platforms use their own division runtimes.
 
+## Normal complex pivot (#1475)
+
+The same `fsz_divide.f90` command now repeats p = 5+19i with δ = 0.
+With gfortran 13.3.0 at both optimization levels, ZSKTF2 reports INFO 1
+and a zero product. For δ = 2⁻²⁴ it reports INFO 0 and Pf = δp.
+The [full inverse probe](../pfaffian_condition/README.md#normal-complex-reciprocal-1475)
+and the [three-hop probe](../lanczos_child/README.md#normal-complex-pivot-1475)
+test the callers.
+
+Cases 4 and 5 use A01 = δ−2 and A12 = 2p (zero-based). Cases 6
+and 7 use A01 = δ−(1+4i) and A12 = −71+39i = (1+4i)p. The latter
+ratio has both lanes nonzero and exercises the ordinary GNU quotient
+independently of the Rust exact axis-ratio correction. Both optimization
+levels give the same INFO and analytic Pfaffian δp as the A12 = p cases.
+
+To inspect the evaluated expression on GNU/Linux, run the following
+after setting `src` and `out` as in the previous section.
+
+```bash
+gfortran -O2 -fno-fast-math -ffp-contract=off -fdump-tree-optimized \
+    -c "$src/zsktf2.f" -o "$out/zsktf2.o"
+nm -u "$out/zsktf2.o"
+grep -B36 'zskr2 (' "$out"/zsktf2*.optimized
+```
+
+GNU Fortran emits Smith division inline at `zsktf2.f:250`. It does not
+call the C compiler's complex division runtime. In the imaginary-dominant
+branch the ratio r is 5/19 and the denominator d is 19 + 5r. Computing
+the two divisions (r/d, −1/d) gives a real component of
+`0x1.a874b9b3113e6p-7`. The squared-modulus formula gives
+`0x1.a874b9b3113e5p-7`. This one-step difference leaves −i·2⁻⁵⁵ in
+the leading pivot after cancellation.
+
 ## Sources
 
 Both mVMC 1.4.0 (`e83aa6cb1e37bfc4876848787ed2f61721a7e972`) and

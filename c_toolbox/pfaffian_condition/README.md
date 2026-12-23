@@ -17,6 +17,7 @@ bash c_toolbox/pfaffian_condition/run.sh /tmp/mVMC-1.5.0 > /tmp/condition.txt
 bash c_toolbox/pfaffian_condition/run.sh /tmp/mVMC-1.5.0 --growth
 bash c_toolbox/pfaffian_condition/run.sh /tmp/mVMC-1.5.0 --support
 bash c_toolbox/pfaffian_condition/run.sh /tmp/mVMC-1.5.0 --reciprocal
+bash c_toolbox/pfaffian_condition/run.sh /tmp/mVMC-1.5.0 --quotient
 ```
 
 The driver verifies SHA-256 digests of the upstream sources in `SHA256SUMS`.
@@ -52,6 +53,21 @@ This backward-error check supplements the direct Pfaffian and cofactor checks.
 
 All 200 checks passed on Linux x86_64 with GCC, G++ and gfortran 13.3.0,
 `-O2 -fno-fast-math -ffp-contract=off` and OpenBLAS 0.3.26 with one thread.
+
+## Normal complex reciprocal (#1475)
+
+`--quotient` uses the [upper pivot probe](../pfaffian_zskr2/README.md#normal-complex-pivot-1475)
+in the full complex solver. Independent unit pairs pad the first four
+rows to orders 6, 64, 128 and 130. On the GNU/Linux host described above
+all ten checks passed. With δ = 0 the solver leaves the sentinel Pfaffian
+−37 intact and returns INFO 1 at order 4. For larger orders it reports the
+first zero separator at row n−2, since a later paired pivot is also zero.
+`B01` on error shows workspace contents only.
+
+At δ = 2⁻²⁴ all paired pivots are nonzero. Separator recovery succeeds,
+the Pfaffian is δp, and the signed inverse has B01 = 1/δ. Check the
+Pfaffian and the scaled cofactor within eight binary64 epsilons relative,
+allowing rounding in the final product and solve.
 
 ## Growth in an intermediate entry (#1451)
 

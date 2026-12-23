@@ -924,7 +924,7 @@ mod tests {
         };
         let hops = [[4, 1, 2, 1], [4, 0, 0, 0], [5, 0, 1, 0]];
         // GreenFuncN returns conj(Pf(new) / Pf(old)). The contractions
-        // and factors here are dyadic. Allow eight roundings on the
+        // here are exact. Allow eight roundings on the
         // scale of the result, so losing either component fails (#1427).
         let check = |got: Complex64| {
             assert!(
@@ -963,6 +963,24 @@ mod tests {
                 (5, 3, z),
             ];
             check_three_hop_ratio(complex, &pairs, z.conj());
+        }
+    }
+
+    #[test]
+    fn three_hop_platform_pivot_preserves_the_singular_boundary() {
+        // The GNU ZSKTF2 update forms (1/p)*p = 1 in both ratio branches.
+        // The nonzero child entries are (03,12,15,24,45) =
+        // (1,-p,p,1-delta,1). Expanding (0,3) gives -delta*p (#1475).
+        for p in [Complex64::new(5., 19.), Complex64::new(19., 5.)] {
+            for delta in [0., 2_f64.powi(-24)] {
+                let pairs = [
+                    (2, 3, -Complex64::ONE),
+                    (4, 3, p),
+                    (4, 6, -p),
+                    (5, 2, Complex64::from(1. - delta)),
+                ];
+                check_three_hop_ratio(true, &pairs, (p * delta).conj());
+            }
         }
     }
 

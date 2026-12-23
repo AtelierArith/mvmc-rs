@@ -19,6 +19,9 @@
 #[path = "rank2_real_regression.rs"]
 mod rank2_real_regression;
 
+mod ratios;
+pub use ratios::IsolatedRank2;
+
 use num_complex::Complex64;
 
 use crate::backend::{self, BlasScalar};
@@ -69,8 +72,8 @@ pub fn zsktf2_turbo(
     sktf2_generic::<_, false>(a, pivots, FactorizationMode::Turbo)
 }
 
-/// Complex LTL decomposition with C's standard complex division and ZSKR2
-/// column update order.
+/// Complex LTL decomposition with PfaPack's upper pivot quotient and
+/// ZSKR2 column update order.
 pub fn zsktf2_c_compat(
     a: &mut SqMat<'_, Complex64>,
     pivots: &mut [PivotIndex1Based],
@@ -299,6 +302,21 @@ impl UpperRank2Kernel for f64 {
     }
 }
 
+// GNU Fortran lowers ONE/p in ZSKTF2 to Smith's quotient. The two
+// components must be divided separately. Multiplying by a rounded
+// reciprocal of the denominator can lose the cancellation in #1475.
+// Keep the numerator's zero terms for a signed-zero component of p.
+#[inline]
+fn upper_reciprocal(p: Complex64) -> Complex64 {
+    if p.re.abs() < p.im.abs() {
+        let ratio = p.re / p.im;
+        Complex64::new(ratio + 0., -1.) / (p.im + p.re * ratio)
+    } else {
+        let ratio = p.im / p.re;
+        Complex64::new(1., 0. - ratio) / (p.re + p.im * ratio)
+    }
+}
+
 impl UpperRank2Kernel for Complex64 {
     fn pivot_score(self) -> f64 {
         // BLAS IZAMAX uses the one-norm, keeping the first tie.
@@ -308,6 +326,9 @@ impl UpperRank2Kernel for Complex64 {
         if !matches!(mode, FactorizationMode::Scaled) {
             let denom = pivot.norm_sqr();
             if denom.is_normal() {
+                if matches!(mode, FactorizationMode::C) {
+                    return upper_reciprocal(pivot);
+                }
                 if let FactorizationMode::Fsz(divide) = mode {
                     return divide(Self::ONE, pivot);
                 }
@@ -326,7 +347,17 @@ impl UpperRank2Kernel for Complex64 {
         mode: FactorizationMode,
     ) {
         if !matches!(mode, FactorizationMode::Turbo) {
-            update_upper_rank2_c_order_scalar(data, lda, kk0, k0, alpha);
+            check_update_upper_rank2_args(data, lda, kk0, k0);
+            let (cols, y, x) = split_update_upper_rank2_cols(data, lda, kk0, k0);
+            let pivot = x[kk0];
+            let (x, y) = (&x[..kk0], &y[..kk0]);
+            if let Some(ratios) = IsolatedRank2::new(x, y, pivot) {
+                update_columns(cols, lda, x, y, alpha, |i, j, a, b| {
+                    ratios.products(i, j, a, b)
+                });
+            } else {
+                update_columns(cols, lda, x, y, alpha, |_, _, a, b| (a, b));
+            }
             return;
         }
         for j in 0..kk0 {
@@ -533,7 +564,7 @@ fn update_upper_rank2_f64_c_order(data: &mut [f64], lda: usize, kk0: usize, k0: 
 }
 
 #[inline]
-fn update_upper_rank2_c_order_scalar<T: BlasScalar + PartialEq>(
+fn update_upper_rank2_c_order_scalar<T: UpperRank2Kernel + PartialEq>(
     data: &mut [T],
     lda: usize,
     kk0: usize,
@@ -541,36 +572,48 @@ fn update_upper_rank2_c_order_scalar<T: BlasScalar + PartialEq>(
     alpha: T,
 ) {
     check_update_upper_rank2_args(data, lda, kk0, k0);
-    let (write_cols, col_kk0_data, col_k0_data) = split_update_upper_rank2_cols(data, lda, kk0, k0);
+    let (cols, y, x) = split_update_upper_rank2_cols(data, lda, kk0, k0);
+    update_columns(cols, lda, &x[..kk0], &y[..kk0], alpha, |_, _, a, b| (a, b));
+}
 
+#[inline]
+fn update_columns<T: UpperRank2Kernel + PartialEq>(
+    write_cols: &mut [T],
+    lda: usize,
+    x: &[T],
+    y: &[T],
+    alpha: T,
+    products: impl Fn(usize, usize, T, T) -> (T, T),
+) {
     // The first column has no strict upper entries.
     if let Some(diagonal) = write_cols.first_mut() {
         *diagonal = T::pfaf_zero();
     }
-    for j in 1..kk0 {
+    for j in 1..x.len() {
         let col_j = &mut write_cols[j * lda..][..=j];
         col_j[j] = T::pfaf_zero();
         // DSKR2/ZSKR2 skip a zero column before forming either product.
         // In particular, zero times an overflowing reciprocal is NaN (#1435).
-        if col_kk0_data[j] == T::pfaf_zero() && col_k0_data[j] == T::pfaf_zero() {
+        if y[j] == T::pfaf_zero() && x[j] == T::pfaf_zero() {
             continue;
         }
-        let temp1 = alpha * col_kk0_data[j];
-        let temp2 = alpha * col_k0_data[j];
+        let temp1 = alpha * y[j];
+        let temp2 = alpha * x[j];
 
         // Move the scale to X only for this column. Reassociating
         // finite products in a neighboring column can erase its pivot.
         if !temp1.finite() {
             for i in 0..j {
-                let first = (alpha * col_k0_data[i]) * col_kk0_data[j];
-                col_j[i] = (col_j[i] + first) - col_kk0_data[i] * temp2;
+                let first = (alpha * x[i]) * y[j];
+                col_j[i] = (col_j[i] + first) - y[i] * temp2;
             }
             continue;
         }
         for i in 0..j {
             // dskr2.f and zskr2.f round the sum before subtracting the
             // second product. Regrouping can erase a nonzero pivot (#1422).
-            col_j[i] = (col_j[i] + col_k0_data[i] * temp1) - col_kk0_data[i] * temp2;
+            let (add, sub) = products(i, j, x[i] * temp1, y[i] * temp2);
+            col_j[i] = (col_j[i] + add) - sub;
         }
     }
 }
@@ -644,6 +687,147 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn isolated_unit_ratios_preserve_exact_and_nearby_zero_pivots() {
+        use Complex64 as Z;
+        let fsz = |a: &mut SqMat<'_, Z>, piv: &mut [PivotIndex1Based]| {
+            zsktf2_fsz(a, piv, |num, den| {
+                assert_eq!(num, Z::ONE);
+                upper_reciprocal(den)
+            })
+        };
+        // The two reciprocal conventions can lose different cancellations.
+        for p in [
+            Z::new(5., 19.),
+            Z::new(1., 12.),
+            Z::new(1., 15.),
+            Z::new(15., 1.),
+        ] {
+            for u in [Z::ONE, -Z::ONE, Z::I, -Z::I] {
+                for d in [Z::ZERO, Z::from(2_f64.powi(-24)), Z::I * 2_f64.powi(-56)] {
+                    // A01 <- (-1+d) + conj(u) * (u*p / p) = d.
+                    let mut input = [Z::ZERO; 16];
+                    input[4] = d - 1.;
+                    input[12] = u.conj();
+                    input[9] = u * p;
+                    input[14] = p;
+                    for factor in [zsktf2, zsktf2_c_compat, zsktf2_partial, fsz] {
+                        let mut data = input;
+                        let mut a = SqMat::new(&mut data, 4);
+                        let mut piv = [PivotIndex1Based(0); 4];
+                        let info = factor(&mut a, &mut piv);
+                        assert_eq!(
+                            info,
+                            if d == Z::ZERO { Err(1) } else { Ok(()) },
+                            "p={p} u={u} d={d}"
+                        );
+                        // A unit phase only exchanges lanes and changes signs.
+                        assert!((a.get(0, 1) - d).norm() <= f64::EPSILON * d.norm());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn either_term_can_have_the_only_exact_ratio() {
+        use Complex64 as Z;
+        // Let p=A23, X=A[0..2,3], Y=A[0..2,2]. With X=(1,1),
+        // Y=(0,p), the second product vanishes even though X1 != 0.
+        // With X=(0,1), Y=(p,0) the first vanishes instead.
+        for p in [Z::new(1., 12.), Z::new(12., 1.), Z::new(5., 19.)] {
+            for u in [Z::ONE, -Z::ONE, Z::I, -Z::I] {
+                for scale in [1., 2., 0.5, 1.5, 3.] {
+                    let h = Z::I * (scale * 2_f64.powi(-56));
+                    for d in [Z::ZERO, h, -h] {
+                        for (first, both) in
+                            [(false, false), (true, true), (false, true), (true, false)]
+                        {
+                            let mut input = [Z::ZERO; 16];
+                            input[4] = if first { d - scale } else { d + scale };
+                            input[14] = p;
+                            if first {
+                                input[12] = u.conj();
+                                input[9] = u * p * scale;
+                                if both {
+                                    input[13] = Z::ONE;
+                                }
+                            } else {
+                                input[13] = u.conj();
+                                input[8] = u * p * scale;
+                                if both {
+                                    input[9] = Z::ONE;
+                                }
+                            }
+                            let factors = [zsktf2_c_compat, zsktf2, zsktf2_partial];
+                            for (factor, partial) in factors.into_iter().zip([false, false, true]) {
+                                let mut data = input;
+                                let mut a = SqMat::new(&mut data, 4);
+                                let mut piv = [PivotIndex1Based(0); 4];
+                                let info = factor(&mut a, &mut piv);
+                                assert_eq!(
+                                    info,
+                                    if d == Z::ZERO { Err(1) } else { Ok(()) },
+                                    "p={p} u={u} d={d} scale={scale} first={first} both={both}"
+                                );
+                                // In the reversed case the full solve swaps rows
+                                // 0 and 1 on the next step. Partial skips it.
+                                let swapped = !first && !partial;
+                                assert_eq!(piv[1].0, if swapped { 1 } else { 2 });
+                                let want = if swapped { -d } else { d };
+                                assert!((a.get(0, 1) - want).norm() <= f64::EPSILON * d.norm(),
+                                    "p={p} u={u} d={d} scale={scale} first={first} both={both} partial={partial}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gnu_reciprocal_rounds_the_two_lanes_separately() {
+        // The independent ZSKTF2 control uses p=5+19i. Its two scalar
+        // divisions preserve this cancellation before any repair.
+        let p = Complex64::new(5., 19.);
+        let q = Complex64::new(1., 4.);
+        for d in [0., 2_f64.powi(-24), -2_f64.powi(-24)] {
+            let mut a = [Complex64::ZERO; 16];
+            a[4] = d - q;
+            a[12] = Complex64::ONE;
+            a[9] = Complex64::new(-71., 39.); // (1+4i) * p
+            a[14] = p;
+            let mut pivots = [PivotIndex1Based(0); 4];
+            let pf = zskpfa_upper(&mut SqMat::new(&mut a, 4), &mut pivots);
+            let expected = p * d;
+            assert!((pf - expected).norm() <= 8. * f64::EPSILON * expected.norm());
+        }
+    }
+
+    #[test]
+    fn isolated_products_require_an_exact_identity_in_the_ordinary_range() {
+        use Complex64 as Z;
+        let p = Z::new(5., 19.);
+        let add = Z::new(1., -2_f64.powi(-55));
+        let tiny = Z::from(f64::from_bits(1));
+        for (x, y, pivot) in [
+            (tiny, p, p),
+            (Z::ZERO, Z::new(p.re.next_up(), p.im), p),
+            (Z::ZERO, p * 2_f64.powi(-520), p * 2_f64.powi(-520)),
+            (Z::ZERO, p * 2_f64.powi(510), p * 2_f64.powi(510)),
+        ] {
+            let (xs, ys) = ([Z::ONE, x], [p, y]);
+            if let Some(repair) = IsolatedRank2::new(&xs, &ys, pivot) {
+                let (result, _) = repair.products(0, 1, add, tiny);
+                assert!((result.im - add.im).abs() <= f64::EPSILON * add.im.abs());
+            }
+        }
+        let (xs, ys) = ([Z::ONE, Z::ZERO], [Z::ZERO, p]);
+        let repair = IsolatedRank2::new(&xs, &ys, p).unwrap();
+        let (failed, _) = repair.products(0, 1, Z::from(f64::NAN), Z::ZERO);
+        assert!(failed.re.is_nan());
     }
 
     #[test]
