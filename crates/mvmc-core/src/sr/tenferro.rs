@@ -35,9 +35,9 @@ use num_complex::Complex64;
 use tenferro_cpu::{DotLayout, PreparedDot};
 use tenferro_linalg::{LinalgOps, MatOp, TriangularSolveOptions};
 use tenferro_tensor::{
-    AsView, ContractionScalar::F64, DotGeneralAccumulation, DotGeneralConfig, StridedSliceSpec,
-    TensorRead, TensorView, TensorViewMut, TensorWrite, TypedTensor, TypedTensorView,
-    TypedTensorViewMut,
+    AsView, ContractionScalar::F64, DotGeneralAccumulation, DotGeneralConfig, Engine,
+    StridedSliceSpec, TensorRead, TensorView, TensorViewMut, TensorWrite, TypedTensor,
+    TypedTensorView, TypedTensorViewMut,
 };
 
 use crate::tenferro_engine::{contract_axis, SerialEngine, StageError};
@@ -247,11 +247,32 @@ pub(crate) fn weight_complex_sample(
         }
         return Ok(());
     }
+    with_real_lanes(input, out, |engine, x, y| {
+        engine.scale_read_into(F64(w), x, y)
+    })
+}
+
+/// Add a PhysCal sample with a real weight, independently in each lane.
+pub(crate) fn add_weighted_row(
+    w: f64,
+    input: &[Complex64],
+    out: &mut [Complex64],
+) -> Result<(), StageError> {
+    with_real_lanes(input, out, |engine, x, y| {
+        engine.axpby_read_into_accum(F64(w), x, F64(1.), y)
+    })
+}
+
+fn with_real_lanes(
+    input: &[Complex64],
+    out: &mut [Complex64],
+    update: impl FnOnce(&mut dyn Engine, TensorRead<'_>, TensorWrite<'_>) -> tenferro_tensor::Result<()>,
+) -> Result<(), StageError> {
     shared().engine.exec(|engine| {
         let x = TypedTensorView::from_slice([input.len()], [1], 0, input)?;
         let mut y = TypedTensorViewMut::from_slice([out.len()], [1], 0, out)?;
-        engine.scale_read_into(
-            F64(w),
+        update(
+            engine,
             TensorRead::from_view(TensorView::F64(x.as_real_view()?)),
             TensorWrite::from_view(TensorViewMut::F64(y.as_real_view_mut()?)),
         )

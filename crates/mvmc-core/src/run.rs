@@ -32,7 +32,7 @@ use crate::counter::reduce_counter;
 use crate::initial_params::{read_initial_def, read_opt_para_file};
 use crate::io::{output_data, output_opt_data, store_opt_data};
 use crate::measurement_batch::SlotStatus;
-use crate::observables::clear_phys_quantity;
+use crate::observables::{accumulate_row, clear_phys_quantity, store_and_accumulate_row};
 use crate::reducer::{Reducer, ReducerAsDyn, SingleProcessReducer};
 use crate::slater_update::{update_slater_elm, update_slater_elm_fsz};
 use crate::state::{SROptData, SrStorage, ThreadedPfaPackWorkspace, VmcOptimizationState};
@@ -3267,42 +3267,37 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                     timer.start(54);
                     crate::observables::accumulate_twist(&mut phys.phys_twist, data, &ele_num, w);
                     timer.stop(54);
-                    for (dst, src) in phys.phys_n_body_g.iter_mut().zip(n_body) {
-                        *dst += w * src;
-                    }
-                    for (index, value) in one_body.iter().copied().enumerate() {
-                        phys.local_cis_ajs[index] = value;
-                        phys.phys_cis_ajs[index] += w * value;
-                    }
+                    accumulate_row(&mut phys.phys_n_body_g, &n_body, w);
+                    store_and_accumulate_row(
+                        &mut phys.local_cis_ajs,
+                        &mut phys.phys_cis_ajs,
+                        &one_body,
+                        w,
+                    );
                     crate::observables::accumulate_two_body_gex_sample(
                         &mut phys.phys_cis_ajs_ckt_alt,
                         &one_body,
                         &data.green_two_ex_indices,
                         Complex64::new(w, 0.0),
                     );
-                    for (index, value) in direct.into_iter().enumerate() {
-                        phys.local_cis_ajs_ckt_alt_dc[index] = value;
-                        phys.phys_cis_ajs_ckt_alt_dc[index] += w * value;
-                    }
+                    store_and_accumulate_row(
+                        &mut phys.local_cis_ajs_ckt_alt_dc,
+                        &mut phys.phys_cis_ajs_ckt_alt_dc,
+                        &direct,
+                        w,
+                    );
                     if let Some(values) = lanczos_green {
-                        for (dst, src) in phys.phys_lanczos_qcisajsq.iter_mut().zip(values.one_body)
-                        {
-                            *dst += src;
-                        }
-                        for (dst, src) in phys
-                            .phys_lanczos_qcisajscktaltq
-                            .iter_mut()
-                            .zip(values.factored_two_body)
-                        {
-                            *dst += src;
-                        }
-                        for (dst, src) in phys
-                            .phys_lanczos_qcisajscktaltq_dc
-                            .iter_mut()
-                            .zip(values.direct_two_body)
-                        {
-                            *dst += src;
-                        }
+                        accumulate_row(&mut phys.phys_lanczos_qcisajsq, &values.one_body, 1.);
+                        accumulate_row(
+                            &mut phys.phys_lanczos_qcisajscktaltq,
+                            &values.factored_two_body,
+                            1.,
+                        );
+                        accumulate_row(
+                            &mut phys.phys_lanczos_qcisajscktaltq_dc,
+                            &values.direct_two_body,
+                            1.,
+                        );
                     }
                 }
 

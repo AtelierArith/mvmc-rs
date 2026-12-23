@@ -1,7 +1,8 @@
 //! FSZ Green measurement lifecycle and ordered weighted accumulation.
 
 use super::{
-    green_func1_fsz, green_func1_fsz_complex, green_func2_fsz, green_func2_fsz_complex, spin_code,
+    accumulate_row, green_func1_fsz, green_func1_fsz_complex, green_func2_fsz,
+    green_func2_fsz_complex, spin_code, store_and_accumulate_row,
 };
 use crate::c_timer::CTimer;
 use crate::state::VmcOptimizationState;
@@ -167,19 +168,23 @@ pub fn calculate_green_func_fsz_timed<const TIMED: bool>(
         .map(|factors| context.n_body(factors, Some(spins)))
         .collect();
     let phys = state.phys_quantities.as_mut().expect("checked above");
-    for (slot, value) in phys.phys_n_body_g.iter_mut().zip(n_body) {
-        *slot += weight * value;
-    }
-    for (index, value) in direct.into_iter().enumerate() {
-        phys.local_cis_ajs_ckt_alt_dc[index] = value;
-        phys.phys_cis_ajs_ckt_alt_dc[index] += weight * value;
-    }
+    accumulate_row(&mut phys.phys_n_body_g, &n_body, weight);
+    store_and_accumulate_row(
+        &mut phys.local_cis_ajs_ckt_alt_dc,
+        &mut phys.phys_cis_ajs_ckt_alt_dc,
+        &direct,
+        weight,
+    );
+    // Keep both temporary row releases in the original timer scope.
+    drop((n_body, direct));
     timer.stop(51);
     timer.start(52);
-    for (index, value) in one_body.iter().copied().enumerate() {
-        phys.local_cis_ajs[index] = value;
-        phys.phys_cis_ajs[index] += weight * value;
-    }
+    store_and_accumulate_row(
+        &mut phys.local_cis_ajs,
+        &mut phys.phys_cis_ajs,
+        &one_body,
+        weight,
+    );
     timer.stop(52);
     timer.start(53);
     for (index, &(first, second)) in data.green_two_ex_indices.iter().enumerate() {
