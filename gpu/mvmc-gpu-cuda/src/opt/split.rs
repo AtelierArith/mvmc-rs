@@ -68,7 +68,7 @@ pub(super) fn run(model: Model, config: OptConfig) -> Result<OptResult, String> 
     if p.vmc_calc_mode != 0 || p.nsrcg != 0 || config.nsteps == 0 {
         return Err("NSplitSize=2 Opt requires NVMCCalMode=0, NSRCG=0, and positive steps".into());
     }
-    State::checked_geometry(&model, &config)?;
+    State::checked_geometry(&model, &config, true)?;
     let [root_id, peer_id] = partition::devices(&config)?;
     let mut replica = model.clone();
     replica.restart_steps = 0;
@@ -140,7 +140,8 @@ impl Worker {
         if rank != 0 {
             local.samples_per_walker = 1;
         }
-        let mut live = State::prepare_with_derivatives(engine, model, &local, rank == 0)?;
+        let mut live =
+            State::prepare_buffers(engine, model, &local, memory::Run::SplitOpt { rank })?;
         live.resident.delayed_updates = false;
         live.initialize(engine)?;
         let packet = partition::packet(engine, &live.model, walkers)?;

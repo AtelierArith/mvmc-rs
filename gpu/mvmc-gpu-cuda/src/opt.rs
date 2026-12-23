@@ -451,6 +451,7 @@ impl State {
     fn checked_geometry(
         model: &Model,
         config: &OptConfig,
+        split_hops: bool,
     ) -> Result<(IntervalGeometry, usize, usize, usize), String> {
         if config.nsteps == 0 {
             return Err("resident GPU walkers and step count must be positive".into());
@@ -511,16 +512,7 @@ impl State {
             ngutz: model.ng,
             nproj: model.nproj,
         };
-        let shared = if model.complex {
-            crate::interval::resident::complex_shared_bytes(geom)
-        } else {
-            geom.shared_bytes()
-        };
-        if shared > 48 * 1024 {
-            return Err(format!(
-                "GPU sampler shared memory ({shared} bytes) exceeds 49152 bytes"
-            ));
-        }
+        geom.resident_launch(model.complex, split_hops)?;
         Ok((geom, samples, interval, warmup))
     }
 
@@ -548,8 +540,9 @@ impl State {
         config: &OptConfig,
         run: memory::Run,
     ) -> Result<Self, String> {
-        let derivatives = matches!(run, memory::Run::Opt);
-        let (geom, samples, interval, warmup) = Self::checked_geometry(&model, config)?;
+        let derivatives = run.derivatives();
+        let split_hops = run.split_hops();
+        let (geom, samples, interval, warmup) = Self::checked_geometry(&model, config, split_hops)?;
         let w = geom.walkers;
         let n = geom.n;
         let lanes = model.lanes();
@@ -594,8 +587,14 @@ impl State {
         } else {
             0
         };
-        let mut sampler =
-            IntervalSampler::prepare_for_rebuild(backend, geom, &host, capacity, model.complex)?;
+        let mut sampler = IntervalSampler::prepare_for_rebuild(
+            backend,
+            geom,
+            &host,
+            capacity,
+            model.complex,
+            split_hops,
+        )?;
         sampler.total_hops = hops;
         let mut resident = ResidentInterval::from_sampler(backend, sampler, model.seed)?;
         // BackFlow only logs measurement drift, never sampler repair events.

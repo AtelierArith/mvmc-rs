@@ -60,7 +60,8 @@ impl ResidentInterval {
         // restores labels and occupations after evaluating the owned planes.
         // On acceptance the consumer refactors every plane on each device
         // before publishing the new inverse and Pfaffian tables.
-        if (self.backflow.is_some() && !s.complex)
+        if !s.hop.split
+            || (self.backflow.is_some() && !s.complex)
             || self.repair.enabled
             || self.repair.logging
             || (self.guide_scale != 0. && (s.complex || self.fsz || self.rbm.is_some()))
@@ -68,7 +69,7 @@ impl ResidentInterval {
         {
             return Err(tenferro_tensor::Error::unsupported(
                 "split sampler",
-                "requires immediate updates without repair, complex storage for BackFlow, \
+                "requires a split launch, immediate updates without repair, complex storage for BackFlow, \
                  and real normal orbitals without RBM for guided sampling",
             ));
         }
@@ -101,7 +102,6 @@ impl ResidentInterval {
                 }),
             );
         }
-        let (threads, groups, shared) = launch_geometry(g);
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
         let i = |n: usize| Arg::I(n as i32);
         let [rbm, rbmw, theta, nneuron] = self.rbm_args(exec)?;
@@ -114,10 +114,10 @@ impl ResidentInterval {
                 exec.zero_bytes(exec.ptr(&self.total_accepts)?, g.walkers * 4)?;
             }
             exec.launch(
-                module.function("interval_resident_split_hop")?,
+                module.function(s.hop.kernel(true))?,
                 (g.walkers as u32, 1, 1),
-                threads,
-                shared,
+                s.hop.threads,
+                s.hop.dynamic,
                 &[
                     p(&s.ele)?,
                     p(&s.occ)?,
@@ -136,7 +136,7 @@ impl ResidentInterval {
                     i(g.ne),
                     i(g.nsite),
                     i(g.nqp),
-                    i(groups),
+                    i(s.hop.groups),
                     i(g.ngutz),
                     i(g.nproj),
                     p(&s.hops_done)?,

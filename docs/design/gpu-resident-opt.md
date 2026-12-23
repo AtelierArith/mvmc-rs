@@ -679,8 +679,9 @@ pending correction, including the separate electron-slot unit vectors.
 Each return, partial interval and rebuild boundary flushes the queue. A second
 inverse buffer uses the existing factorization output allocation, whose lifetime
 does not overlap sampling; only small per-walker vector packets are added.
-The resident kernel uses four warps per walker, with QP groups limited by the
-shared-memory budget. It keeps the five-word proposal tape and acceptance rule.
+The resident kernel uses up to four warps per walker. The number of QP groups
+depends on the [total shared memory per block](gpu-resident-model-support.md#interval-launch-limits).
+It keeps the five-word proposal tape and acceptance rule.
 
 The same matrix sizes use paired skew elimination after parameter updates or
 sampling rebuilds. Up to four rank-two elimination changes are held in shared

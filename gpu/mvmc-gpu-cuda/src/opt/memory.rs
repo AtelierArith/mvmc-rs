@@ -22,12 +22,36 @@ impl BinPhase {
 
 pub(super) enum Run {
     Opt,
+    /// Both live samplers exchange proposals. Only the root forms derivatives.
+    SplitOpt {
+        rank: usize,
+    },
     Measurement,
     /// Global count and the allocations still to be made on this device.
     Bin {
         walkers: usize,
         phase: BinPhase,
     },
+}
+
+impl Run {
+    pub(super) fn derivatives(&self) -> bool {
+        matches!(self, Self::Opt | Self::SplitOpt { rank: 0 })
+    }
+
+    /// The public entry point uses NSplitSize to select a runner. Inside a
+    /// runner the worker role determines which kernels can actually launch.
+    /// Detached measurement shards never exchange proposals.
+    pub(super) fn split_hops(&self) -> bool {
+        matches!(
+            self,
+            Self::SplitOpt { .. }
+                | Self::Bin {
+                    phase: BinPhase::Combined(_),
+                    ..
+                }
+        )
+    }
 }
 
 struct BinBudget<'a> {
@@ -268,7 +292,7 @@ pub(super) fn preflight<B: Engine + ?Sized>(
     cg: Option<&super::cg::Layout>,
     windows: usize,
 ) -> Result<(), String> {
-    let mut budget = Budget::new(g, m, matches!(run, Run::Opt), hops, windows)?;
+    let mut budget = Budget::new(g, m, run.derivatives(), hops, windows)?;
     if let Some(layout) = cg {
         budget.include_cg(layout);
     }
@@ -301,6 +325,23 @@ mod tests {
             nqp: 32,
             ngutz: 1,
             nproj: 3,
+        }
+    }
+
+    #[test]
+    fn only_live_split_workers_need_both_hop_entries() {
+        let bin = |phase| Run::Bin { walkers: 8, phase };
+        assert!(Run::Opt.derivatives());
+        assert!(!Run::Opt.split_hops());
+        assert!(!Run::Measurement.derivatives());
+        assert!(!Run::Measurement.split_hops());
+        assert!(!bin(BinPhase::Single).split_hops());
+        for rank in 0..2 {
+            let opt = Run::SplitOpt { rank };
+            assert_eq!(opt.derivatives(), rank == 0);
+            assert!(opt.split_hops());
+            assert!(bin(BinPhase::Combined(rank)).split_hops());
+            assert!(!bin(BinPhase::Shard(rank)).split_hops());
         }
     }
 

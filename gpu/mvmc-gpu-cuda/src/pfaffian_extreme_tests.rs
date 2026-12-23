@@ -323,7 +323,8 @@ pub(super) fn prepare<T: TestScalar>(
         jast: &vec![-1; g.nsite * g.nsite],
         params: &[],
     };
-    let sampler = IntervalSampler::prepare_for_rebuild(engine, g, &host, 0, T::COMPLEX).unwrap();
+    let sampler =
+        IntervalSampler::prepare_for_rebuild(engine, g, &host, 0, T::COMPLEX, false).unwrap();
     ResidentInterval::from_sampler(engine, sampler, 79).unwrap()
 }
 
