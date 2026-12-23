@@ -532,6 +532,92 @@ fn full_f64_download_checks_ranges_and_stream_completion() {
 }
 
 #[test]
+#[ignore = "requires CUDA to check contraction ownership across runtimes"]
+fn resident_contractions_reject_foreign_empty_outputs() {
+    use tenferro_ext::raw_exec::dot_general_f64_into;
+    use tenferro_tensor::DotGeneralConfig;
+
+    let devices = cuda_devices().unwrap();
+    let mut owner = CudaEngine::open(devices[0].id()).unwrap();
+    let dot = DotGeneralConfig {
+        lhs_contracting_dims: [1].as_slice().into(),
+        rhs_contracting_dims: [0].as_slice().into(),
+        lhs_batch_dims: Default::default(),
+        rhs_batch_dims: Default::default(),
+    };
+    let (lhs, rhs, mut empty, square, inner, mut full) =
+        with_kernel_exec(&mut owner, "dot.owner", |exec| {
+            let full = exec.alloc_f64_tensor(&[2, 3])?;
+            // SAFETY: six FP64 entries cover the entire output.
+            unsafe { exec.upload(exec.ptr(&full)?, &[7_f64; 6])? };
+            Ok((
+                exec.alloc_f64_tensor(&[0, 2])?,
+                exec.alloc_f64_tensor(&[2, 3])?,
+                exec.alloc_f64_tensor(&[0, 3])?,
+                exec.alloc_f64_tensor(&[2, 2])?,
+                exec.alloc_f64_tensor(&[2, 0])?,
+                full,
+            ))
+        })
+        .unwrap();
+    let before = raw_exec_counters();
+    dot_general_f64_into(&mut owner, &lhs, &rhs, &dot, &mut empty).unwrap();
+    // The empty inner dimension still has a nonempty result. The operation
+    // must overwrite all six sentinels without requiring cuTENSOR.
+    dot_general_f64_into(&mut owner, &inner, &empty, &dot, &mut full).unwrap();
+    assert_eq!(raw_exec_counters(), before);
+    let zeros =
+        with_kernel_exec(&mut owner, "dot.read", |exec| exec.download_f64(&full, 6)).unwrap();
+    assert_eq!(zeros, [0.; 6]);
+    assert_eq!(
+        raw_exec_counters() - before,
+        RawExecCounters {
+            download_calls: 1,
+            download_bytes: 48,
+            synchronizations: 2,
+            scopes: 1,
+            ..Default::default()
+        }
+    );
+
+    // First use a distinct runtime on the same device. Also exercise a
+    // second device when visible, reporting all rejected domains together.
+    let mut failures = Vec::new();
+    for (ordinal, device) in devices.iter().take(2).enumerate() {
+        let mut other = CudaEngine::open(device.id()).unwrap();
+        let (left, right, mut dst, mut matrix) =
+            with_kernel_exec(&mut other, "dot.foreign", |exec| {
+                Ok((
+                    exec.alloc_f64_tensor(&[0, 2])?,
+                    exec.alloc_f64_tensor(&[2, 3])?,
+                    exec.alloc_f64_tensor(&[0, 3])?,
+                    exec.alloc_f64_tensor(&[2, 3])?,
+                ))
+            })
+            .unwrap();
+        let before = raw_exec_counters();
+        for (case, a, b, out) in [
+            ("empty output", &lhs, &rhs, &mut dst),
+            ("nonempty output", &square, &rhs, &mut matrix),
+            ("empty input", &left, &rhs, &mut empty),
+            ("nonempty input", &square, &right, &mut full),
+        ] {
+            let kind = dot_general_f64_into(&mut owner, a, b, &dot, out)
+                .err()
+                .map(|err| err.kind());
+            if kind != Some(ErrorKind::RuntimeState) {
+                failures.push((ordinal, case, kind));
+            }
+        }
+        assert_eq!(raw_exec_counters(), before);
+    }
+    assert!(
+        failures.is_empty(),
+        "unexpected domain results {failures:?}"
+    );
+}
+
+#[test]
 #[ignore = "requires CUDA"]
 fn resident_tensor_buffers_preserve_scope_and_runtime_ownership() {
     let device = cuda_devices().unwrap()[0].id();

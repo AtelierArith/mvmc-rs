@@ -613,6 +613,9 @@ where
 }
 
 /// Submit a contraction between shaped resident FP64 buffers.
+///
+/// All three buffers must belong to the session's CUDA runtime, including
+/// zero-element inputs and destinations.
 pub fn dot_general_f64_into<B: Engine + ?Sized>(
     session: &mut B,
     lhs: &DeviceBuffer,
@@ -622,9 +625,19 @@ pub fn dot_general_f64_into<B: Engine + ?Sized>(
 ) -> tenferro_tensor::Result<()> {
     let lhs = TensorRead::Tensor(lhs.f64_tensor()?);
     let rhs = TensorRead::Tensor(rhs.f64_tensor()?);
+    let empty = out.is_empty();
     // A view destination would stage a full product and copy it back on CUDA.
     let out = TensorWrite::Tensor(out.f64_tensor_mut()?);
     with_cuda_engine(session, |cuda| {
+        // tenferro 0.15.1 skips the destination check when zero_into has
+        // nothing to fill. A foreign allocation must not trigger cuBLAS replay.
+        if empty && out.as_read().allocation_domain() != Some(cuda.runtime().allocation_domain_id())
+        {
+            return Err(Error::runtime_state(
+                "dot_general_f64_into",
+                "expected an output allocated by this CUDA runtime",
+            ));
+        }
         cuda.dot_general_read_into(lhs, rhs, dot, out)
     })
     .ok_or_else(|| backend("dot_general_f64_into", "CUDA execution session required"))?
