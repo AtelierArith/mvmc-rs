@@ -242,6 +242,20 @@ fn resident_backflow_normal_and_general_match_cpu() {
             model = Model::from_data(data, model.seed).unwrap();
         }
         let mut state = State::prepare(&mut backend, model, &config).unwrap();
+        // The packed BackFlow table replaces the four ordinary orbital
+        // maps. Their logical lengths are zero even with non-null storage.
+        with_raw_exec(&mut backend, "backflow.tables", |exec| {
+            let b = &state.buffers;
+            for empty in [&b.pa, &b.pb, &b.sa, &b.sb] {
+                assert!(empty.is_empty());
+                assert_ne!(exec.ptr(empty)?, 0);
+            }
+            let (table, _) = state.resident.backflow.as_ref().unwrap();
+            let expected = &state.model.backflow;
+            assert_eq!(exec.download_i32(table, expected.len())?, *expected);
+            Ok(())
+        })
+        .unwrap();
         state.initialize(&mut backend).unwrap();
         let tape = tape(walkers, hops);
         let m = &state.model;

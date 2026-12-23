@@ -502,8 +502,8 @@ impl Plan {
             fresh: exec.alloc_bytes(4 * (count + 1))?,
             burn_hash: None,
             fixed_endpoints: None,
-            starts: upload(exec, &sectors.iter().map(|&n| n as i32).collect::<Vec<_>>())?,
-            ops: upload(exec, &self.ops)?,
+            starts: exec.upload_i32(&sectors.iter().map(|&n| n as i32).collect::<Vec<_>>())?,
+            ops: exec.upload_i32(&self.ops)?,
             coefficients: super::upload_complex(exec, &self.coefficients)?,
         })
     }

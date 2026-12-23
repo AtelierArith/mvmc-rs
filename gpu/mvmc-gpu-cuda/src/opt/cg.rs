@@ -119,17 +119,17 @@ impl Layout {
             limit,
             trace,
         } = *self;
-        let alloc_i32 = |count: usize| exec.alloc_bytes((count * 4).max(1));
+        let scratch = |count: usize| exec.alloc_bytes((count * 4).max(1));
         Ok(CgBuffers {
             vec: exec.alloc_f64(6 * np)?,
-            active: alloc_i32(np)?,
+            active: scratch(np)?,
             st: exec.alloc_f64(8)?,
-            ist: alloc_i32(8)?,
+            ist: scratch(8)?,
             y: exec.alloc_f64(rows_per_walker * walkers)?,
             oodiag: exec.alloc_f64(np)?,
             trace: exec.alloc_f64(trace)?,
-            iterations: alloc_i32(steps)?,
-            fallback: alloc_i32(steps)?,
+            iterations: exec.alloc_i32(steps)?,
+            fallback: exec.alloc_i32(steps)?,
             limit,
         })
     }

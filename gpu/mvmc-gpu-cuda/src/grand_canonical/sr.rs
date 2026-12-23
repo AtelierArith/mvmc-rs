@@ -4,7 +4,7 @@ mod split;
 #[cfg(all(test, feature = "two-gpu-tests"))]
 mod split_tests;
 use super::{invalid, physcal::Plan, GcOutput, GcSampling};
-use crate::opt::{self, upload};
+use crate::opt;
 use mvmc_core::output_files::{create_sr_info, format_sr_info_row, SrInfoRow};
 use mvmc_core::state::VmcOptimizationState;
 use mvmc_expert_parsers::ExpertModeData;
@@ -123,7 +123,7 @@ impl Dense {
             cofactors: (bytes != 0).then(|| exec.alloc_bytes(bytes)).transpose()?,
             samples,
             dim,
-            index: upload(exec, &index)?,
+            index: exec.upload_i32(&index)?,
             scale: exec.upload_f64(&scale)?,
             derivatives: exec.alloc_f64_tensor(&[dim, 2 * samples])?,
             energy: exec.alloc_f64_tensor(&[2 * samples, 1])?,
@@ -230,8 +230,7 @@ impl Dense {
         let p = |x| exec.ptr(x).map(Arg::P);
         let np = Arg::I(n as i32);
         let count = Arg::I(self.samples as i32);
-        let flags = upload(
-            exec,
+        let flags = exec.upload_i32(
             &(0..n)
                 .map(|i| i32::from(mvmc_core::sr::component_is_optimized(data, i)))
                 .collect::<Vec<_>>(),
@@ -580,7 +579,7 @@ mod tests {
         let (index, scale) = with_kernel_exec(&mut backend, "gc.sr.maps", |exec| {
             let sr = Dense::new(exec, &data, 1)?;
             Ok((
-                download::<i32>(exec, &sr.index)?,
+                exec.download_i32(&sr.index, 8 * 8 * 16)?,
                 download::<f64>(exec, &sr.scale)?,
             ))
         })
