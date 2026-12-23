@@ -7,16 +7,17 @@ use mvmc_core::{SlaterMatrixData, ThreadedPfaPackWorkspace};
 use num_complex::Complex64 as C;
 
 fn check_inverse(n: usize, x: f64, y: C, t: f64, pf: C, inverse: impl Fn(usize, usize) -> C) {
-    // Pf = xt = 1. Beyond the 4x4 block, independent unit pairs leave
-    // the Pfaffian unchanged. B = -A^-1 has B03 = y/(xt), B30 = -B03.
+    // Beyond the 4x4 block, independent unit pairs leave the product
+    // Pf = xt unchanged. B = -A^-1 has B03 = y/(xt), B30 = -B03.
     let tol = 8. * f64::EPSILON;
-    assert!((pf - C::ONE).norm() <= tol);
+    let matching = x * t;
+    assert!((pf - matching).norm() <= tol * matching.abs());
     for i in 0..n {
         for j in i..n {
             let expected = match (i, j) {
                 (0, 1) => C::from(1. / x),
                 (2, 3) => C::from(1. / t),
-                (0, 3) => y,
+                (0, 3) => y / matching,
                 _ if i >= 4 && i % 2 == 0 && j == i + 1 => C::ONE,
                 _ => C::ZERO,
             };
@@ -154,6 +155,70 @@ fn forward_numerator_overflows_but_the_inverse_fits() {
 #[test]
 fn backward_numerator_and_rank_two_temporary_overflow_but_the_inverse_fits() {
     exercise(2_f64.powi(1022), 8., f64::MIN_POSITIVE, Ok(()));
+}
+
+#[test]
+fn a_subnormal_intermediate_keeps_both_normal_inverse_cofactors() {
+    // The product y / 2^800 takes 3, 1.5 or less than half a
+    // subnormal quantum before division by h brings it back in range.
+    let large = 2_f64.powi(800);
+    for (shift, factor) in [(274, 3.), (275, 3.), (400, 1.)] {
+        let h = 2_f64.powi(-shift);
+        exercise(large, factor * h, h, Ok(()));
+        exercise(h, factor * h, large, Ok(()));
+    }
+}
+
+#[test]
+fn a_rank_two_update_retains_a_half_quantum_before_the_tridiagonal_division() {
+    // tmisawa/Julia-mVMC#156. The first update produces
+    // A03 = -(2q+3) 2^-1075 in the real lane. Independently, the
+    // Pfaffian minor gives B12 = (A05 A34 + A03 A45)/Pf for -A^-1.
+    let h = 2_f64.powi(-275);
+    let f = 2_f64.powi(800);
+    let pool = ThreadedPfaPackWorkspace::new(6, 1);
+    let tol = 16. * f64::EPSILON;
+    for q in [0, 1, -1, 2, -2] {
+        let mut a = vec![0.; 36];
+        let mut m = SlaterMatrixData::zeros(1, 3, 3, false);
+        for (i, j, value) in [
+            (0, 1, C::ONE),
+            (2, 3, C::from(h)),
+            (3, 4, C::new(6. * h, h.recip())),
+            (4, 5, C::from(f)),
+            (0, 5, C::from(-0.5)),
+            (0, 3, C::from(-f64::from(q) * f64::from_bits(1))),
+        ] {
+            a[i + 6 * j] = value.re;
+            a[j + 6 * i] = f64::NAN;
+            m.slater_elm.set(0, i, j, value);
+            m.slater_elm.set(0, j, i, -value);
+        }
+        let expected = f64::from(3 + 2 * q);
+        let batch = mvmc_core::batched_pfaffian::pfaffian_inverse_in_place(&mut a, 6, 1);
+        assert!((batch.pf[0] - f * h).abs() <= tol * (f * h));
+        for x in [a[1 + 6 * 2], -a[2 + 6]] {
+            assert!((x * f - expected).abs() <= tol * expected.abs());
+        }
+        calc_m_all_fsz_complex(
+            &[0, 1, 2, 0, 1, 2],
+            &[0, 0, 0, 1, 1, 1],
+            &m.slater_elm,
+            &mut m.inv_m,
+            &mut m.pf_m,
+            0,
+            1,
+            3,
+            3,
+            &pool,
+        )
+        .unwrap();
+        assert!((m.pf_m[0] - f * h).norm() <= tol * (f * h));
+        for z in [-m.inv_m.get(0, 1, 2), m.inv_m.get(0, 2, 1)] {
+            assert!((z.re * f - expected).abs() <= tol * expected.abs());
+            assert!((z.im * 2_f64.powi(251) - 1.).abs() <= tol);
+        }
+    }
 }
 
 #[test]

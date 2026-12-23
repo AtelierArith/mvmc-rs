@@ -336,24 +336,6 @@ impl<T: PfScalar> Plane<T> {
         sync();
     }
 
-    /// Dividing by a small pivot can magnify a rounded product. Scale each
-    /// multiplicand once and the divisor twice. A product below 2^-1022
-    /// with both inputs nonzero bounds each input by 2^54. For divisors
-    /// below 2^-512, use the extra headroom so even two minimum subnormals
-    /// give a normal intermediate: -2148 + 2 * 767 = -614.
-    #[inline(always)]
-    fn tiny_step<const SUBTRACT: bool>(previous: T, edge: T, divisor: T) -> (T, T) {
-        let shift = if divisor.max_component() < ldexp(1.0, -512) {
-            767
-        } else {
-            511
-        };
-        let scale = T::from_real(ldexp(1.0, shift));
-        let product = (previous * scale) * (edge * scale);
-        let numerator = if SUBTRACT { T::ZERO - product } else { product };
-        (numerator, (divisor * scale) * scale)
-    }
-
     /// Preserve the multiply, add/subtract and divide order. On the
     /// exceptional retry scale a numerator that exceeded the scalar range.
     /// The scale leaves room for two real products and the right-hand side.
@@ -372,22 +354,6 @@ impl<T: PfScalar> Plane<T> {
             previous.pivot_product(edge, *previous_numerator, previous_pivot),
         );
         *previous_numerator = numerator;
-        // With a zero RHS the next ratio may still be normal even after
-        // underflow or loss of low bits in the product (#1464). Both
-        // directions matter since a tiled solve may publish either sign.
-        let (numerator, divisor) = if T::Real::MAX_EXPONENT == f64::MAX_EXP
-            && numerator.max_component() < f64::MIN_POSITIVE
-            && rhs == T::ZERO
-            && previous != T::ZERO
-            && edge != T::ZERO
-            && divisor.max_component() < 1.0
-            && divisor != T::ZERO
-            && numerator.finite()
-        {
-            Self::tiny_step::<SUBTRACT>(previous, edge, divisor)
-        } else {
-            (numerator, divisor)
-        };
         if RETRY
             && !numerator.finite()
             && previous.finite()
@@ -405,7 +371,7 @@ impl<T: PfScalar> Plane<T> {
             let scale = T::from_real(ldexp(1.0, -shift));
             add(rhs * scale, (previous * scale) * edge) / (divisor * scale)
         } else {
-            numerator / divisor
+            numerator.inverse_step(rhs, previous, if SUBTRACT { -edge } else { edge }, divisor)
         }
     }
 
@@ -510,7 +476,8 @@ impl<T: PfScalar> Plane<T> {
         }
     }
 
-    /// Return false only for factor growth with the original input in W.
+    /// Return false to retry factor growth or a failed alternate ordering
+    /// from the original upper triangle retained in W.
     #[inline(always)]
     unsafe fn attempt<L: Layout<T>, const RETRY: bool>(self, forced: *mut i16) -> bool {
         let status = shared!(batch_status, i32);
@@ -525,14 +492,15 @@ impl<T: PfScalar> Plane<T> {
             } else {
                 growth::prepare_input(self.a, self.w, self.n, forced)
             };
-        let preserved = input == Support::Preserved;
+        let reversed = input == Support::Reversed;
+        let preserved = input == Support::Preserved || reversed;
         let info = self.factor::<L>(s);
         if tid() == 0 {
             *status = self.factor_status::<RETRY>(s.piv, info, preserved, s.idx);
             *self.status = *status;
         }
         sync();
-        if preserved && growth::factor_overflow(self.a, self.n) {
+        if (reversed && *status != 0) || (preserved && growth::factor_overflow(self.a, self.n)) {
             return false;
         }
         if *status != 0 || input == Support::Singular {
@@ -575,6 +543,9 @@ impl<T: PfScalar> Plane<T> {
         }
         if input != Support::Dense {
             sync();
+            if reversed {
+                panel::reverse(self.out, self.n);
+            }
             support::clear_forced(self.out, self.n, forced);
         }
         true

@@ -2,6 +2,7 @@
 //! failures (#1464). Check Pf(A) and A A^-1 independently on the same planes.
 
 use super::{cuda_devices, rebuild, CudaEngine, TestScalar};
+use mvmc_gpu::testkit::skew_inverse_residuals as residuals;
 use num_complex::Complex64 as C;
 
 #[derive(Clone, Copy, Debug)]
@@ -90,41 +91,6 @@ fn matrices<T: TestScalar>(n: usize, cases: &[Case]) -> Vec<T> {
         }
     }
     input
-}
-
-// Each dot product has at most two nonzero terms. Scale it locally
-// by those terms and one unit of I. A global condition bound would
-// conceal the lost multiplier. Check AB and BA separately because
-// the two triangular halves can come from different recurrences.
-fn residuals<T: TestScalar>(a: &[T], b: &[f64], n: usize) -> [f64; 2] {
-    let read = |i: usize, j: usize| {
-        let v = &b[(i + n * j) * T::lanes()..];
-        T::from_pair(v[0], if T::COMPLEX { v[1] } else { 0. })
-    };
-    let mut worst = [0_f64; 2];
-    for j in 0..n {
-        for i in 0..n {
-            let mut r = [if i == j { -T::one() } else { T::zero() }; 2];
-            let mut scale = [1.; 2];
-            for k in [i.wrapping_sub(1), i + 1] {
-                if k < n {
-                    let terms = [a[i + k * n] * read(k, j), read(j, k) * a[k + i * n]];
-                    for t in 0..2 {
-                        r[t] = r[t] + terms[t];
-                        scale[t] += terms[t].modulus();
-                    }
-                }
-            }
-            for t in 0..2 {
-                assert!(
-                    scale[t].is_finite() && r[t].modulus().is_finite(),
-                    "({i},{j})"
-                );
-                worst[t] = worst[t].max(r[t].modulus() / scale[t]);
-            }
-        }
-    }
-    worst
 }
 
 fn check<T: TestScalar>(

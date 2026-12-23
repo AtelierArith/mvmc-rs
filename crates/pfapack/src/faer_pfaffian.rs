@@ -129,7 +129,7 @@ fn checked_product<T: BlasScalar>(n: usize, lower: &[T], value: T) -> Result<T, 
 // can amplify rounding to order one, even when colmat returns finite values.
 // Fall back to the C order in that regime (#1437). Unlike a global norm
 // product, this leaves independent pairs with widely different scales alone.
-fn sensitive_pair<T: Copy>(
+fn sensitive_pair<T: ScaleScalar>(
     n: usize,
     lower: &[T],
     inverse: &[T],
@@ -139,16 +139,59 @@ fn sensitive_pair<T: Copy>(
         return false;
     }
     let limit = 1.0 / (n as f64 * f64::EPSILON);
-    lower
+    let mut extreme = false;
+    let sensitive = lower
         .chunks_exact(n)
         .zip(inverse.chunks_exact(n))
         .enumerate()
         .any(|(j, (a, b))| {
-            a[j + 1..]
-                .iter()
-                .zip(&b[j + 1..])
-                .any(|(&x, &y)| sensitivity(x, y) >= limit)
-        })
+            a[j + 1..].iter().zip(&b[j + 1..]).any(|(&x, &y)| {
+                // A ratio of two components in this range cannot
+                // underflow. Reuse the strict-lower sensitivity pass.
+                extreme |= crate::range::extreme(x);
+                sensitivity(x, y) >= limit
+            })
+        });
+    sensitive || extreme && tiny_panel_multiplier(n, lower)
+}
+
+// colmat retains its L factors privately. A tiny ratio to a preceding
+// pivot can corrupt the inverse even when the combined result is finite
+// (#1467). Leave the input untouched for the upper-order recovery.
+// Opposite scales on independent pairs do not form a multiplier.
+#[cold]
+fn tiny_panel_multiplier<T: ScaleScalar>(n: usize, lower: &[T]) -> bool {
+    let edge = |i: usize, j: usize| lower[i.max(j) + n * i.min(j)].scale_components();
+    for i in 0..n {
+        let mut largest = 0_f64;
+        let mut partner = 0;
+        for j in 0..n {
+            if i == j {
+                continue;
+            }
+            let [re, im] = edge(i, j);
+            let tiny = |v: f64| v != 0. && v.abs() < largest * f64::MIN_POSITIVE;
+            if largest > 1. && (tiny(re) || tiny(im)) {
+                // A forced axis pivot can have an exact subnormal
+                // multiplier. With other neighbors even that multiplier
+                // can lose bits in a second product (the small RHS case).
+                let [x, y] = edge(i, partner);
+                let lost = |v| (v * largest.recip()) * largest != v;
+                if (x != 0. && y != 0.)
+                    || lost(re)
+                    || lost(im)
+                    || (0..n).any(|k| k != i && k != partner && edge(partner, k) != [0., 0.])
+                {
+                    return true;
+                }
+            }
+            if re.abs().max(im.abs()) > largest {
+                largest = re.abs().max(im.abs());
+                partner = j;
+            }
+        }
+    }
+    false
 }
 
 // The provider retains paired factors and uses its triangular inverse/GEMM.

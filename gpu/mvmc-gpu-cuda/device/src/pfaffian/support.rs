@@ -13,6 +13,8 @@ pub(super) enum Support {
     Constrained,
     /// The caller also retained the input for a possible range retry.
     Preserved,
+    /// Reversed the pivot order and retained the original input.
+    Reversed,
 }
 
 /// Use the first 4n + 4 ceil(n/32) bytes of idle scratch. The first

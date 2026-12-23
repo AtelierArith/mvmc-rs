@@ -53,9 +53,11 @@ fn main() {
     set_launch_bounds(&mut image, "interval_paired_factor", 128, Some(5));
     set_launch_bounds(&mut image, "pfinv_f64", 256, Some(2));
     set_launch_bounds(&mut image, "pfinv_f64_wide", 1024, Some(1));
-    // Budget the checked minor products for the actual Opt and PhysCal
-    // launches. Only the cofactor kernel needs a minimum block count.
+    // Budget the checked minors and paired inverse fallback for the actual
+    // 256-thread Opt and PhysCal launches. Keep room for four real FSZ
+    // blocks on sm_86 even when the rare paired solve needs local storage.
     set_launch_bounds(&mut image, "opt_cofactors", 256, Some(6));
+    set_launch_bounds(&mut image, "opt_fsz_lanczos_candidates", 256, Some(4));
     set_launch_bounds(&mut image, "opt_complex_fsz_lanczos_candidates", 256, None);
     fs::write(out.join("mvmc.ptx"), image).expect("writing the bounded device image");
 }
