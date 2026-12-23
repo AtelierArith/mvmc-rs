@@ -112,11 +112,8 @@ impl Window {
         model: &Model,
     ) -> TensorResult<OptRestart> {
         let len = 3 * (model.np + 2);
-        let mut fields = vec![0.; len + 2];
-        // SAFETY: the final record kernel has filled all triples and both diagnostics.
-        unsafe {
-            exec.download(&mut fields, exec.ptr(&self.summary)?)?;
-        }
+        // The final record kernel fills all triples and both diagnostics.
+        let fields = exec.download_f64(&self.summary, len + 2)?;
         let parameter_history = if let Some(history) = &self.history {
             Some(download_history(
                 model.np,

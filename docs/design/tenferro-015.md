@@ -66,6 +66,44 @@ do
 done
 ```
 
+### Complete FP64 results on CUDA (#1469)
+
+[Opt](../../gpu/mvmc-gpu-cuda/src/opt.rs) reads the error word first.
+On success, the history holds exactly one FP64 value per step and the
+parameters hold one or two lanes per parameter. The [restart summary](../../gpu/mvmc-gpu-cuda/src/opt/restart.rs)
+contains triples and two diagnostics. [Full interval snapshots](../../gpu/mvmc-gpu-cuda/src/interval.rs)
+read all Pfaffian lanes and one log amplitude per walker. The [GC measurement](../../gpu/mvmc-gpu-cuda/src/grand_canonical/physcal.rs)
+returns one packed vector including the trailing status. Each of these
+results uses [`Session::download_tensor`](https://github.com/tensor4all/tenferro-rs/blob/v0.15.1/crates/tenferro-gpu/src/cuda/raw.rs#L367-L428)
+in its existing raw scope. The caller takes ownership of the column-major
+host vector. A checked tenferro complex view splits interleaved Opt
+parameters and rejects an unmatched lane.
+
+The session copies through pinned staging and waits once per download.
+Opt reads the larger of the energy and parameter vectors first, allowing
+the second read to reuse the same staging allocation within the runtime's
+cache limit. A longer restart summary can grow that allocation. The raw adapter
+counts that wait and retires submitted inputs and kernels. The final scope
+wait remains unchanged. Partial reads, empty sentinels, byte buffers and
+caller-provided destinations keep their pointer-based copies. For example,
+interval repair reads only the active status prefix and GC SR reuses
+the caller's complex parameter allocation.
+
+Run the paired comparison on each device from `gpu/mvmc-gpu-cuda`.
+It times the result reads and kernel-only scope exit. The first typed
+sample includes pinning. Each warm pair alternates the order of 16 raw
+and 16 typed reads of identical resident data. The test checks traffic,
+waits, live device allocations and staging reuse. The second command
+times the full Opt result scope and GC measurement on reference inputs.
+
+```sh
+CUDA_VISIBLE_DEVICES=0 cargo nextest run --locked --lib --run-ignored only \
+  --test-threads 1 --success-output immediate -E 'test(full_f64_result_traffic_and_latency)'
+CUDA_VISIBLE_DEVICES=0 cargo nextest run --locked --lib --run-ignored only \
+  --test-threads 1 --success-output immediate \
+  -E 'test(resident_tenferro_products_preserve_opt_results_and_device_status) | test(general_gc_physcal_matches_c_outputs)'
+```
+
 ### Nodal Lanczos and N-body Green functions (#1427)
 
 The CPU child matrix uses two nonconjugating tenferro `dot_general`
@@ -178,7 +216,7 @@ cargo nextest run --locked --cargo-profile test-fast -p mvmc-gpu
 cargo nextest run --locked --cargo-profile test-fast -p mvmc-core --lib \
   --test measurement_tenferro_518 --test sr_tenferro_421 \
   -E 'test(tenferro_measurement::layout_tests) | binary(measurement_tenferro_518) | binary(sr_tenferro_421)'
-cargo nextest run --manifest-path gpu/tenferro-ext/Cargo.toml --lib
+cargo nextest run --locked --manifest-path gpu/tenferro-ext/Cargo.toml --run-ignored all
 cd gpu/mvmc-gpu-cuda
 cargo nextest run --locked --run-ignored all --test-threads 1 \
   --no-fail-fast --retries 0
@@ -186,10 +224,10 @@ cargo nextest run --locked --all-features --run-ignored all --test-threads 1 \
   --no-fail-fast --retries 0
 ```
 
-The independent `tenferro-ext` manifest generates a local lockfile on its
-first standalone run. This step exercises the vendor status, pinned
-allocation and disconnection tests that dependency builds omit. The CUDA runner
-uses its own committed lockfile and requires two visible physical devices.
+The extension and runner share `gpu/mvmc-gpu-cuda/Cargo.lock`. The
+extension command exercises vendor status, pinned allocation, disconnection
+and Rust module lifetime tests. The full runner suite requires two visible
+physical devices.
 The allocation test
 requests more than the device's total memory, checks the reported size
 and cause, and verifies a subsequent small allocation on the same engine.

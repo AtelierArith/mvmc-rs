@@ -82,6 +82,15 @@ The [CUDA gate](../../scripts/run_cuda_gate.sh) exercises the device tests.
   The CUDA test `raw_upload_retains_distinct_fp64_sources_across_waiting_scopes`
   checks immediate source reuse, early errors, source destruction and
   readback after clearing the cache.
+* `RawExec::download_f64` checks the FP64 backing and logical length before
+  calling tenferro's `Session::download_tensor` for a complete result.
+  Like uploads, it rejects graph capture before allocating staging memory.
+  One successful copy accounts for one download and one stream wait.
+  The wait also releases completed uploads and clears pending kernel work.
+  The caller takes ownership of the column-major vector. Partial ranges,
+  empty sentinels, other types and existing output slices use `download`.
+  See the [paired comparison](../../docs/design/tenferro-015.md#complete-fp64-results-on-cuda-1469)
+  for the staging and synchronization checks.
 * SR contractions use tenferro via `dot_general_f64_into`. The FP64 cuBLAS
   fallback handles unsupported or unavailable contraction backends.
 * `DeviceBuffer` stores a tenferro `Tensor` and a logical byte length for the

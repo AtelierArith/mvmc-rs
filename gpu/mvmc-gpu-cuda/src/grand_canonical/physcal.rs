@@ -790,9 +790,8 @@ impl Plan {
         if let Some(planes) = planes {
             planes.finish()?;
         }
-        let mut values = vec![0.; fields + 1];
         // SAFETY: each field reads one column of sums. The result has one
-        // additional slot for the error flag and download waits for completion.
+        // additional slot for the error flag.
         unsafe {
             exec.launch(
                 module.function(KERNELS[3])?,
@@ -819,8 +818,8 @@ impl Plan {
             if let Some(d) = sr.filter(|_| !grouped) {
                 d.means(exec, &error)?;
             }
-            exec.download(&mut values, exec.ptr(&result)?)?;
         }
+        let mut values = exec.download_f64(&result, fields + 1)?;
         let status = values.pop().unwrap() as i32;
         if status & 16 != 0 {
             return Err(invalid(
