@@ -72,9 +72,8 @@ pub(super) fn single(
             })
             .unwrap();
         }
-        let mut values = vec![0.; measure.output_len];
-        with_raw_exec(engine, "backflow.bin.download", |exec| {
-            measure.download_measurement(exec, &state, &mut values)
+        let (values, _) = with_raw_exec(engine, "backflow.bin.download", |exec| {
+            measure.download_measurement(exec, &state)
         })
         .unwrap();
         // Independent four-electron CPU factors and short GPU tree sums.

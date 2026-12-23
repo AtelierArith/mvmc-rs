@@ -89,9 +89,8 @@ fn single<C: FszOverlap>(
             })
             .unwrap();
         }
-        let mut values = vec![0.; measure.output_len];
-        with_raw_exec(engine, "fsz.bin.download", |exec| {
-            measure.download_measurement(exec, &state, &mut values)
+        let (values, _) = with_raw_exec(engine, "fsz.bin.download", |exec| {
+            measure.download_measurement(exec, &state)
         })
         .unwrap();
         // Short, well-separated L16 trajectories. Full C-order CPU factors

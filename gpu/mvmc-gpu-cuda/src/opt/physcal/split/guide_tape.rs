@@ -76,15 +76,15 @@ fn single(
         } else {
             state.resident.advance(engine).unwrap();
         }
-        let mut values = vec![0.; m.output_len];
-        let words = with_raw_exec(engine, "guide.tape", |exec| {
+        let (values, words) = with_raw_exec(engine, "guide.tape", |exec| {
             // SAFETY: clear the full packed output at the bin boundary.
             unsafe {
                 exec.zero_bytes(exec.ptr(&m.means)?, m.means.byte_len())?;
             }
             m.observe(exec, &state, 0)?;
-            m.download_measurement(exec, &state, &mut values)?;
-            download::<u32>(exec, state.resident.tape().0, FIRST.len())
+            let (values, _) = m.download_measurement(exec, &state)?;
+            let words = download::<u32>(exec, state.resident.tape().0, FIRST.len())?;
+            Ok((values, words))
         })
         .unwrap();
         if hop == 0 {

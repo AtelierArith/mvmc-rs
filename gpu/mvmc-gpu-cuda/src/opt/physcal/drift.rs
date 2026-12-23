@@ -119,41 +119,38 @@ impl Measurement {
         &self,
         exec: &RawExec<'_, '_>,
         state: &State,
-        output: &mut Vec<f64>,
-    ) -> tenferro_tensor::Result<Option<DriftReport>> {
+    ) -> tenferro_tensor::Result<(Vec<f64>, Option<DriftReport>)> {
         let mut error = [0i32];
 
-        // SAFETY: allocations have these exact lengths, execution has
-        // completed before the public API returns host observations. A
-        // failed run exposes only the status word.
+        // SAFETY: the resident status is one i32. A failed run exposes
+        // only that word, before we touch the aggregate or counters.
         unsafe {
             exec.download(&mut error, exec.ptr(&state.resident.error)?)?;
         }
         if let Some(failure) = ResidentFailure::from_status(error[0]) {
             return Err(gpu_error(format!("GPU PhysCal failed: {failure}")));
         }
-        let base = exec.ptr(&self.means)?;
+        // Even with no Green operators, the packed tensor includes the
+        // energy row. Its logical size also covers any reserved drift tail.
+        let len = self.means.byte_len() / size_of::<f64>();
         if state.resident.repair.logging {
             // Sampler history and BackFlow logging are mutually exclusive.
             // Copy the eight u64 counters verbatim to the reserved tail
             // on the same tenferro stream before the single result read.
             assert!(self.drift.is_none());
-            assert_eq!(output.len() - self.output_len, 8);
+            assert_eq!(len.checked_sub(self.output_len), Some(8));
             let history = state.resident.history.as_ref().expect("logged sampler");
             // SAFETY: history starts with 64 bytes of counters. Both
             // allocations remain live through the following download.
             unsafe {
                 exec.copy_device(
-                    tenferro_ext::raw_exec::at8(base, self.output_len),
+                    tenferro_ext::raw_exec::at8(exec.ptr(&self.means)?, self.output_len),
                     exec.ptr(history)?,
                     size_of::<[u64; 8]>(),
                 )?;
             }
         }
-        // SAFETY: output spans the means allocation including any drift tail.
-        unsafe {
-            exec.download(output, base)?;
-        }
+        let mut output = exec.download_f64(&self.means, len)?;
         // Decode the integer tail before floating-point finiteness checks.
         let drift = if state.resident.repair.logging {
             Some(DriftReport::Sampler(std::array::from_fn(|i| {
@@ -165,7 +162,7 @@ impl Measurement {
                 .map(|_| DriftReport::Backflow(BackflowDrift::read(&output[self.output_len..])))
         };
         output.truncate(self.output_len);
-        Ok(drift)
+        Ok((output, drift))
     }
 }
 

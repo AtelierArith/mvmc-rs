@@ -66,7 +66,7 @@ do
 done
 ```
 
-### Complete FP64 results on CUDA (#1469)
+### Complete FP64 results on CUDA (#1469, #1497)
 
 [Opt](../../gpu/mvmc-gpu-cuda/src/opt.rs) reads the error word first.
 On success, the history holds exactly one FP64 value per step and the
@@ -78,6 +78,19 @@ results uses [`Session::download_tensor`](https://github.com/tensor4all/tenferro
 in its existing raw scope. The caller takes ownership of the column-major
 host vector. A checked tenferro complex view splits interleaved Opt
 parameters and rejects an unmatched lane.
+
+Opt can also record the *pre-update* parameter history. In real mode the
+whole `[NPara, steps]` tensor is downloaded once and each value gets a
+zero imaginary part. Complex mode writes the interleaved lanes into the
+final complex vector through tenferro's mutable real view. Both preserve
+the step order, independently of the length of the restart window.
+
+[PhysCal](../../gpu/mvmc-gpu-cuda/src/opt/physcal/drift.rs) checks the
+device status before downloading the complete aggregate. Even with no
+Green operators it includes the energy. For sampler logging the last
+eight words hold integer counters. Decode their bits before validating
+the means. BackFlow uses its own diagnostic format. The returned values
+exclude either diagnostic tail. A failure reads just the status word.
 
 The session copies through pinned staging and waits once per download.
 Opt reads the larger of the energy and parameter vectors first, allowing
@@ -102,6 +115,12 @@ CUDA_VISIBLE_DEVICES=0 cargo nextest run --locked --lib --run-ignored only \
 CUDA_VISIBLE_DEVICES=0 cargo nextest run --locked --lib --run-ignored only \
   --test-threads 1 --success-output immediate \
   -E 'test(resident_tenferro_products_preserve_opt_results_and_device_status) | test(general_gc_physcal_matches_c_outputs)'
+CUDA_VISIBLE_DEVICES=0 cargo nextest run --locked --lib --run-ignored only \
+  --test-threads 1 --success-output immediate \
+  -E 'test(resident_opt_restart_history_downloads_one_complete_tensor) |
+      test(physcal_empty_operators_download_energy_or_only_failed_status) |
+      test(indexed_drift_preserves_sampler_and_transfer_counts) |
+      test(lanczos_repair_logging_keeps_tape_and_batches_counters)'
 ```
 
 ### Interval integer transfers on CUDA (#1482)

@@ -225,9 +225,8 @@ fn single(
             .unwrap();
         }
         assert!(supplied.is_none_or(<[u32]>::is_empty));
-        let mut values = vec![0.; measure.output_len];
-        with_raw_exec(engine, "test.windows.download", |exec| {
-            measure.download_measurement(exec, &state, &mut values)
+        let (values, _) = with_raw_exec(engine, "test.windows.download", |exec| {
+            measure.download_measurement(exec, &state)
         })
         .unwrap();
         if measure.lanczos.is_some() {
