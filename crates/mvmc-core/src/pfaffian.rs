@@ -39,7 +39,9 @@
 #![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 
 use num_complex::Complex64;
-use pfapack::range::{forced_pair_overflow, InverseSupport, ScaleScalar, SkewScale};
+use pfapack::range::{
+    forced_pair_overflow, reversed_rank_update, InverseSupport, ScaleScalar, SkewScale,
+};
 use pfapack::{
     dsktf2, utu2inv_complex, utu2inv_complex_fsz, utu2inv_real, utu2pfa_complex, utu2pfa_real,
     zsktf2_c_compat, zsktf2_fsz, zsktf2_turbo, SqMat,
@@ -956,6 +958,7 @@ fn solve_slater_plane<T: ScaleScalar>(
     // The upper solve destroys its input. Capture only exact constraints
     // and let the solver report its own INFO before acting on them.
     let support = InverseSupport::from_upper(n, |i, j| plane[i + j * n]);
+    let reversed = reversed_rank_update(n, plane);
     let original = || {
         let mut a = vec![T::default(); n * n];
         assemble(&mut a)?;
@@ -967,7 +970,7 @@ fn solve_slater_plane<T: ScaleScalar>(
         Ok(pf)
     };
     let pf = match solve(plane) {
-        Ok(pf) => pf,
+        Ok(pf) => retry_rank_update(plane, reversed, |a| solve(a).ok()).unwrap_or(pf),
         // Near f64::MAX the final product can overflow even when every
         // individual paired pivot is finite.
         Err(error)
@@ -989,6 +992,22 @@ fn solve_slater_plane<T: ScaleScalar>(
     }
     *pf_slot = pf;
     Ok(())
+}
+
+// A tiny ratio can round a rank-two update before the tridiagonal
+// solve sees it. Keep the original diagnostic and inverse until the
+// opposite order also returns a complete finite result.
+fn retry_rank_update<T: ScaleScalar>(
+    plane: &mut [T],
+    reversed: Option<Vec<T>>,
+    solve: impl FnOnce(&mut [T]) -> Option<T>,
+) -> Option<T> {
+    let mut reversed = reversed?;
+    let pf = solve(&mut reversed)?;
+    for (out, x) in plane.iter_mut().zip(reversed.into_iter().rev()) {
+        *out = -x;
+    }
+    Some(pf)
 }
 
 #[cold]
@@ -1100,7 +1119,10 @@ pub(crate) fn rebuild_real<const NEGATIVE_INVERSE: bool>(
     let len = n_size * n_size;
     ws.buf_m_real[..len].copy_from_slice(&plane[..len]);
     let pf = match rebuild_real_c::<NEGATIVE_INVERSE>(plane, n_size, ws) {
-        Ok(pf) => pf,
+        Ok(pf) => retry_rank_update(plane, reversed_rank_update(n_size, &ws.buf_m_real), |a| {
+            rebuild_real_c::<NEGATIVE_INVERSE>(a, n_size, ws).ok()
+        })
+        .unwrap_or(pf),
         Err(error)
             if matches!(error, RealRebuildError::NonFinite(pf) if !pf.is_finite())
                 || upper_overflowed(plane, n_size) =>

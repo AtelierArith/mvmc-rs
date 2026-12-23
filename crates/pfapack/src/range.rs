@@ -2,14 +2,20 @@
 //!
 //! A full rank-two update may need an entry larger than the output type
 //! even when both Pf(A) and A⁻¹ are representable. Try this transformation
-//! only after a numerical failure. Successful ordinary solves keep their
-//! original pivot order and rounding.
+//! only after a numerical failure. A tiny panel multiplier can instead
+//! leave a finite but inaccurate result. Successful ordinary solves keep
+//! their original pivot order and rounding.
 
 use num_complex::Complex64;
 
 mod product;
+mod tridiagonal;
 pub use product::PivotProducts;
 pub(crate) use product::PivotScale;
+#[cfg(feature = "faer-backend")]
+pub(crate) use tridiagonal::extreme;
+pub(crate) use tridiagonal::{repair_step, tiny_factor};
+pub use tridiagonal::{repair_tridiagonal_row, reversed_rank_update};
 
 /// Scalars supported by the skew range retry.
 pub trait ScaleScalar:
@@ -26,6 +32,13 @@ pub trait ScaleScalar:
     /// Clear a forced zero, preserving either sign of any already-zero component.
     #[doc(hidden)]
     fn clear_roundoff(&mut self);
+
+    /// Only a small, finite, nonzero pivot can amplify a lost product.
+    #[inline]
+    fn can_amplify(self) -> bool {
+        let [x, y] = self.scale_components();
+        x.abs() < 1. && y.abs() < 1. && (x != 0. || y != 0.)
+    }
 
     /// A component of a finite result lies in the largest binary exponent.
     /// This only selects candidates for an exact check, never rejects one.

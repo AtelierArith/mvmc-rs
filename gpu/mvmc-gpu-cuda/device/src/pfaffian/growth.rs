@@ -47,33 +47,34 @@ unsafe fn multiplier<T: PfScalar>(rows: *const i32, i: i32, j: i32) -> T {
     })
 }
 
-/// Fold both checks into the pivot initialization barrier. Only an
-/// exceptional double-precision input needs a copy in W.
+/// Screen the range during pivot initialization, alongside the support
+/// check. Only an exceptional double-precision input needs a copy in W.
 #[inline(never)]
 pub(super) unsafe fn prepare_input<T: PfScalar>(
-    a: *const T,
+    a: *mut T,
     w: *mut T,
     n: i32,
     forced: *mut i16,
 ) -> Support {
     let mut preserve = false;
+    let mut wide = false;
     let mut j = 1 + (tid() >> 5);
     while j < n {
         let mut i = tid() & 31;
         while i < j {
-            preserve |= large(*a.at(i + j * n));
+            let x = *a.at(i + j * n);
+            preserve |= large(x);
+            wide |= panel::extreme(x);
             i += 32;
         }
         j += block_dim() >> 5;
     }
-    let shape = support::inspect(
-        |i, j| *a.at(i + j * n),
-        n,
-        forced,
-        dynamic_shared(),
-        preserve,
-    );
-    if shape != Support::Constrained || !sync_or(preserve) {
+    let shape = support::inspect(|i, j| *a.at(i + j * n), n, forced, dynamic_shared(), wide);
+    if shape != Support::Constrained || !sync_or(wide) {
+        return shape;
+    }
+    let growth = sync_or(preserve);
+    if !growth && panel::direct_order(a, n) != panel::Order::FromStart {
         return shape;
     }
     for (index, i, j) in plane_cells(n) {
@@ -82,7 +83,19 @@ pub(super) unsafe fn prepare_input<T: PfScalar>(
         }
     }
     sync();
-    Support::Preserved
+    if growth {
+        return Support::Preserved;
+    }
+    // The upper factorization starts at the last column. Avoid forming
+    // subnormal multipliers there when the smaller edge can go first.
+    // For even n, Pf(-P A P^T) = Pf(A) with P the reversal permutation.
+    for (index, i, j) in plane_cells(n) {
+        if i < j {
+            *a.at(index) = *w.at(n - 1 - j + (n - 1 - i) * n);
+        }
+    }
+    sync();
+    Support::Reversed
 }
 
 #[inline(never)]

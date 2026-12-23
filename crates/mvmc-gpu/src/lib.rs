@@ -142,6 +142,32 @@ impl Backend {
         }
     }
 
+    // A reverse-order retry must never change an existing failure
+    // such as #423's first zero separator. Only the affected successful
+    // plane is reevaluated, using the same provider and inverse checks.
+    #[cold]
+    fn retry_rank_update<T: PfScalar>(
+        &self,
+        reversed: Vec<T>,
+        input: &[T],
+        n: usize,
+        pf: &mut T,
+        inv: &mut [T],
+    ) -> Result<()> {
+        let (values, mut inverse, outcomes) = self.run(reversed, n, 1)?;
+        if outcomes[0] != PlaneStatus::Ok || exceeds_range(values[0], input, n) {
+            return Ok(());
+        }
+        inverse.reverse();
+        if pfapack::range::restore_forced_zeros(n, |r, c| input[r + c * n], &mut inverse) {
+            *pf = values[0];
+            for (out, x) in inv.iter_mut().zip(inverse) {
+                *out = -x;
+            }
+        }
+        Ok(())
+    }
+
     // Reuse the selected backend on just the failed plane.
     #[cold]
     fn retry_growth<T: PfScalar>(
@@ -266,6 +292,9 @@ pub fn pfaffian_inverse_batched<T: PfScalar>(
             // Roundoff in a forced zero can spoil A * inv even when
             // every intermediate is far below overflow (#1454).
             if pfapack::range::restore_forced_zeros(n, |r, c| input[r + c * n], plane) {
+                if let Some(a) = pfapack::range::reversed_rank_update(n, input) {
+                    backend.retry_rank_update(a, input, n, &mut pf[i], plane)?;
+                }
                 continue;
             }
             *outcome = PlaneStatus::NonFinite;

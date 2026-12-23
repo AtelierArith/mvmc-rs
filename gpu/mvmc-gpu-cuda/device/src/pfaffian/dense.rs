@@ -212,7 +212,7 @@ pub(crate) use resident_block_pfaffian as rc_block_pfaffian;
 
 /// Gauss–Jordan inverse with partial pivoting. A is destroyed and Y
 /// receives A^-1. The first n entries of col hold a snapshot for each
-/// column elimination. The complex paired fallback can use all 2n entries.
+/// column elimination. The paired fallback can use all 2n entries.
 #[inline(always)]
 pub(crate) unsafe fn resident_block_inverse<T: ResidentScalar>(
     a: *mut T,
@@ -222,21 +222,32 @@ pub(crate) unsafe fn resident_block_inverse<T: ResidentScalar>(
 ) -> i32 {
     let factor = shared!(dense_inverse_scale, Complex).cast::<T>();
     let mut tiny = false;
+    let mut extreme = false;
     for (i, r, c) in plane_cells(n) {
         *y.at(i) = if r == c { T::ONE } else { T::ZERO };
-        if T::COMPLEX {
-            tiny |= (*a.at(i)).tiny();
-        }
+        let entry = *a.at(i);
+        tiny |= entry.tiny();
+        extreme |= panel::extreme(entry);
     }
-    if T::COMPLEX {
+    if sync_or(tiny || extreme) {
         // Gauss–Jordan can form a rounded subnormal z/p, then invert it.
         // Reuse the paired solver on the original matrix for direct p/z.
         // This vote also publishes the identity to the whole block.
-        if sync_or(tiny) {
+        if T::COMPLEX && sync_or(tiny) {
             return panel::paired_inverse_direct(a, y, n, col);
         }
-    } else {
-        sync();
+        let order = panel::direct_order(a, n);
+        if order != panel::Order::Unchanged {
+            let reverse = order == panel::Order::FromEnd;
+            if reverse {
+                panel::reverse(a, n);
+            }
+            let ok = panel::paired_inverse_direct(a, y, n, col);
+            if ok != 0 && reverse {
+                panel::reverse(y, n);
+            }
+            return ok;
+        }
     }
     for k in 0..n {
         let p = resident_block_argmax(a.at(k * n), k, n);

@@ -2,7 +2,10 @@
 //! Pass the site permutation separately, as in the FSZ Lanczos and interval callers.
 use super::growth::{check_pf, direct_case, Case};
 use super::{cuda_devices, with_raw_exec, CudaEngine, TestScalar};
-use mvmc_gpu::testkit::{check_rank_two_growth, rank_two_growth_with_x, small_nonzero_inverse};
+use mvmc_gpu::testkit::{
+    check_rank_two_growth, check_small_rhs_inverse, rank_two_growth_with_x, small_nonzero_inverse,
+    small_rhs_plane,
+};
 use num_complex::Complex64;
 use tenferro_ext::raw_exec::{raw_exec_counters, Arg, RawExecCounters};
 
@@ -477,4 +480,86 @@ fn invalid_refactors_do_not_publish_partial_inverses() {
         check_rejections::<f64>(&mut engine, n);
         check_rejections::<Complex64>(&mut engine, n);
     }
+}
+
+/// A normwise residual can be tiny while one component has lost a
+/// significant bit in the tridiagonal solve (#1467). Check both triangles
+/// against the cofactor, including the resident solver's inverse sign.
+fn check_small_rhs<T: TestScalar>(engine: &mut CudaEngine, n: usize, kernel: &str) {
+    let cases = [false, true]
+        .into_iter()
+        .filter(|&phased| !phased || T::COMPLEX)
+        .flat_map(|phased| [0, 1, -1, 2, -2].map(|q| (phased, q)))
+        .flat_map(|(phased, q)| {
+            [(false, false), (true, false), (true, true)]
+                .map(|(reversed, reduced)| (phased, q, reversed, reduced))
+        })
+        .collect::<Vec<_>>();
+    let input: Vec<T> = cases
+        .iter()
+        .flat_map(|&(phased, q, reversed, reduced)| {
+            let mut a = small_rhs_plane(n, q, phased, reversed);
+            if reduced {
+                // Julia-mVMC #156 isolates the first rank-two update.
+                // Removing these two edges leaves the cofactor unchanged.
+                let start = n - 6;
+                for (i, j) in [(1, 2), (2, 5)] {
+                    a[start + i + n * (start + j)] = T::zero();
+                    a[start + j + n * (start + i)] = T::zero();
+                }
+            }
+            a
+        })
+        .collect();
+    let lanes = T::lanes();
+    let (inv, pf) = if kernel == "resident" {
+        let result = probe(engine, n, &input, Mode::Refactor, false);
+        assert_eq!(result.valid, vec![1; cases.len()]);
+        assert_eq!(result.all, 1);
+        (
+            T::as_f64_lanes(&result.inv)
+                .iter()
+                .map(|x| -x)
+                .collect::<Vec<_>>(),
+            T::as_f64_lanes(&result.pf).to_vec(),
+        )
+    } else {
+        let (inv, pf, status) = super::rebuild(engine, kernel, T::as_f64_lanes(&input), n, lanes);
+        assert_eq!(status, vec![0; cases.len()], "{kernel} n={n}");
+        (inv, pf)
+    };
+    let plane = n * n;
+    for (k, (phased, q, reversed, reduced)) in cases.into_iter().enumerate() {
+        // Pf = 2^525 (1 - q 2^-799), or exactly 2^525 in the reduced
+        // case. The correction is below an ulp. Allow for rounding
+        // the three complex factors separately.
+        for (&x, y) in pf[k * lanes..][..lanes].iter().zip([2_f64.powi(525), 0.]) {
+            assert!(
+                (x - y).abs() <= 16. * f64::EPSILON * y.abs(),
+                "{kernel} n={n} case={k} reduced={reduced} Pf {x:e} vs {y:e}"
+            );
+        }
+        let a = &input[k * plane..][..plane];
+        let b = &inv[k * plane * lanes..][..plane * lanes];
+        check_small_rhs_inverse(a, b, n, q, phased, reversed);
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA for batched, panel and resident skew inverses"]
+fn tiny_rhs_does_not_disappear_next_to_a_large_complex_component() {
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    for n in [6, 64, 128] {
+        for kernel in ["pfinv_f64", "resident"] {
+            check_small_rhs::<f64>(&mut engine, n, kernel);
+        }
+        for kernel in ["pfinv_c64", "resident"] {
+            check_small_rhs::<Complex64>(&mut engine, n, kernel);
+        }
+        if n >= 64 {
+            check_small_rhs::<f64>(&mut engine, n, "pfinv_reference_f64");
+            check_small_rhs::<Complex64>(&mut engine, n, "pfinv_reference_c64");
+        }
+    }
+    check_small_rhs::<f64>(&mut engine, 128, "pfinv_f64_wide");
 }

@@ -28,6 +28,7 @@ unsafe fn panel_entry<T: ResidentScalar>(
 /// them. A finite Pfaffian can coexist with an unusable multiplier.
 /// Without FACTOR the four output pointers can be null.
 #[expect(clippy::too_many_arguments)]
+#[inline(always)]
 pub(crate) unsafe fn resident_panel_pfaffian<T: ResidentScalar, const FACTOR: bool>(
     a: *mut T,
     n: i32,
@@ -38,8 +39,29 @@ pub(crate) unsafe fn resident_panel_pfaffian<T: ResidentScalar, const FACTOR: bo
     permutation: *mut i32,
     factor_status: *mut i32,
 ) -> T {
+    factor::<T, FACTOR, true>(a, n, tau, u, lower, diagonal, permutation, factor_status)
+}
+
+#[expect(clippy::too_many_arguments)]
+unsafe fn factor<T: ResidentScalar, const FACTOR: bool, const PRODUCT: bool>(
+    a: *mut T,
+    n: i32,
+    tau: *mut T,
+    u: *mut T,
+    lower: *mut T,
+    diagonal: *mut T,
+    permutation: *mut i32,
+    factor_status: *mut i32,
+) -> T {
     // ResidentScalar is either one double or two adjacent doubles.
-    let product = shared!(panel_product, Complex).cast::<T>();
+    // An inverse-only solve has already evaluated the Pfaffian. Keep its
+    // permutation sign in the idle second slot of u without adding static
+    // shared memory to the real sampler.
+    let product = if PRODUCT {
+        shared!(panel_product, Complex).cast::<T>()
+    } else {
+        u.at(1)
+    };
     let mut scale = PfScale::default();
     let mut lost = false;
     if tid() == 0 {
@@ -93,7 +115,9 @@ pub(crate) unsafe fn resident_panel_pfaffian<T: ResidentScalar, const FACTOR: bo
             }
             let d = *a.at(k + 1 + k * n);
             if tid() == 0 {
-                *product = (*product).pf_product(-d, &mut scale, k + 2 == n);
+                if PRODUCT {
+                    *product = (*product).pf_product(-d, &mut scale, k + 2 == n);
+                }
                 if FACTOR {
                     *diagonal.at(k / 2) = d;
                 }
@@ -109,8 +133,20 @@ pub(crate) unsafe fn resident_panel_pfaffian<T: ResidentScalar, const FACTOR: bo
                     // A subsequent inverse pivot can magnify a multiplier
                     // that underflowed. Even a nonzero subnormal can be
                     // badly rounded, e.g. (3 * 2^-275) / 2^800.
-                    lost |= (ratio.max_component() < f64::MIN_POSITIVE && pivot_entry != T::ZERO)
-                        || (next.max_component() < f64::MIN_POSITIVE && entry != T::ZERO);
+                    // A signed unit only copies or rotates the components.
+                    // For other axial pivots check both lanes before the
+                    // division. A large imaginary part can hide real loss.
+                    let unit = d.axial() && d.max_component() == 1.0;
+                    if PRODUCT || !unit {
+                        let bound = d.max_component() * f64::MIN_POSITIVE;
+                        lost |= (ratio.max_component() < f64::MIN_POSITIVE
+                            && pivot_entry != T::ZERO)
+                            || (next.max_component() < f64::MIN_POSITIVE && entry != T::ZERO)
+                            || (T::COMPLEX
+                                && d.axial()
+                                && (pivot_entry.nonzero_below(bound)
+                                    || entry.nonzero_below(bound)));
+                    }
                     *lower.at(r + k * n) = -next;
                     *lower.at(r + (k + 1) * n) = ratio;
                 }
@@ -161,9 +197,9 @@ pub(crate) unsafe fn resident_panel_inverse<T: ResidentScalar>(
 }
 
 /// The last column of L has no strict lower entries, so it holds tau
-/// through the factorization. Two vectors of n complex values suffice for
-/// u, the paired pivots, permutation and status (28n+4 bytes for n>=2).
-/// Use this only on the complex path, with the original A still available.
+/// through the factorization. The first two entries of u are unused, so
+/// its first slot holds status. The second scratch vector fits n/2 paired
+/// pivots and n i32 permutation indices even for real matrices.
 #[inline(never)]
 pub(super) unsafe fn paired_inverse_direct<T: ResidentScalar>(
     a: *mut T,
@@ -174,9 +210,80 @@ pub(super) unsafe fn paired_inverse_direct<T: ResidentScalar>(
     let tau = y.at((n - 1) * n);
     let diagonal = vec.at(n);
     let permutation = diagonal.at(n / 2).cast::<i32>();
-    let status = permutation.at(n);
-    resident_panel_pfaffian::<T, true>(a, n, tau, vec, y, diagonal, permutation, status);
+    let status = vec.cast::<i32>();
+    factor::<T, true, false>(a, n, tau, vec, y, diagonal, permutation, status);
     i32::from(*status == 0 && panel_inverse::<T, true>(a, y, diagonal, permutation, n))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Order {
+    Unchanged,
+    FromStart,
+    FromEnd,
+}
+
+/// A quotient below 2^-1022 requires a divisor above 2^511 or a
+/// numerator component below 2^-511. Screen for either in an existing
+/// pass and only inspect the full support on exceptional matrices.
+#[inline(always)]
+pub(super) fn extreme<T: PfScalar>(v: T) -> bool {
+    v.max_component() >= ldexp(1.0, 511) || v.nonzero_below(ldexp(1.0, -511))
+}
+
+/// A large axial pivot can map one component of another edge to the
+/// subnormal range before a later pivot would magnify it. Eliminate the
+/// smaller edge first by factoring from the appropriate end (#1467).
+#[inline(never)]
+pub(super) unsafe fn direct_order<T: PfScalar>(a: *const T, n: i32) -> Order {
+    let mut front = false;
+    let mut back = false;
+    for i in block_range(0, n) {
+        let mut peak = T::ZERO;
+        let mut column = i;
+        for j in 0..n {
+            if i == j {
+                continue;
+            }
+            let d = product::edge(a, n, i, j);
+            if !d.finite() {
+                // Keep the original failure diagnostic.
+                front = true;
+                back = true;
+                break;
+            }
+            if d.max_component() > peak.max_component() {
+                peak = d;
+                column = j;
+            }
+        }
+        if !peak.axial() || peak.max_component() <= 1.0 {
+            continue;
+        }
+        let bound = peak.max_component() * f64::MIN_POSITIVE;
+        for j in 0..n {
+            if j != i && product::edge(a, n, i, j).nonzero_below(bound) {
+                front |= j < min(i, column);
+                back |= j > max(i, column);
+            }
+        }
+    }
+    match (sync_or(front), sync_or(back)) {
+        (true, false) => Order::FromStart,
+        (false, true) => Order::FromEnd,
+        _ => Order::Unchanged,
+    }
+}
+
+/// For the reversal permutation P, the inverse of -P A P^T is -P A^-1 P^T.
+/// The transformation is its own inverse and preserves the Pfaffian.
+#[inline(never)]
+pub(super) unsafe fn reverse<T: PfScalar>(a: *mut T, n: i32) {
+    let size = n * n;
+    for i in block_range(0, size / 2) {
+        let j = size - 1 - i;
+        (*a.at(i), *a.at(j)) = (-*a.at(j), -*a.at(i));
+    }
+    sync();
 }
 
 unsafe fn panel_inverse<T: ResidentScalar, const DIRECT: bool>(

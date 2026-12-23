@@ -3,6 +3,46 @@ use num_complex::Complex64;
 use pfapack::faer_pfaffian::{ComplexPfaffianInverseWorkspace, RealPfaffianInverseWorkspace};
 
 #[test]
+fn an_inexact_subnormal_panel_multiplier_keeps_the_upper_input_for_retry() {
+    use pfapack::faer_pfaffian::PfaffianError;
+    for n in [4, 64, 128] {
+        let mut provider = RealPfaffianInverseWorkspace::new(n);
+        let mut lower = vec![0.; n * n];
+        let mut work = lower.clone();
+        for (shift, factor) in [(274, 3.), (275, 3.), (400, 1.)] {
+            for reversed in [false, true] {
+                let x = 2_f64.powi(800);
+                let h = 2_f64.powi(-shift);
+                let mut leading = [x, factor * h, h];
+                if reversed {
+                    leading.reverse();
+                }
+                let mut a = vec![0.; n * n];
+                for i in 0..n - 1 {
+                    a[i + (i + 1) * n] = leading.get(i).copied().unwrap_or(1.);
+                }
+                let input = a.clone();
+                match provider.rebuild_upper::<false>(&mut a, &mut lower, &mut work, |_| true) {
+                    Err(PfaffianError::NumericalFailure) if !reversed && shift != 274 => {
+                        assert_eq!(a, input);
+                    }
+                    Ok(pf) => {
+                        // The reverse order and three exact subnormal
+                        // quanta (shift=274) need no fallback.
+                        let tol = 8. * f64::EPSILON;
+                        assert!((pf - x * h).abs() <= tol * (x * h));
+                        for v in [a[3], -a[3 * n]] {
+                            assert!((v * x - factor).abs() <= tol * factor);
+                        }
+                    }
+                    Err(error) => panic!("n={n} shift={shift} reversed={reversed}: {error:?}"),
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn colmat_must_not_publish_a_rounded_finite_inverse_on_true_overflow() {
     // Work in units of 2^-1074. The larger component overflows iff
     // x * 2^50 >= (x² + y²) * (1 - 2^-54). Compare integers exactly.

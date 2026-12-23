@@ -53,13 +53,13 @@ impl PivotScale {
     }
 }
 
-fn term(x: f64, y: f64, scale: i64) -> (f64, i64) {
+pub(super) fn term(x: f64, y: f64, scale: i64) -> (f64, i64) {
     let (x, ex) = libm::frexp(x);
     let (y, ey) = libm::frexp(y);
     (x * y, scale + i64::from(ex + ey))
 }
 
-fn align((x, ex): (f64, i64), (y, ey): (f64, i64), scale: &mut i64, last: bool) -> f64 {
+pub(super) fn align((x, ex): (f64, i64), (y, ey): (f64, i64), scale: &mut i64, last: bool) -> f64 {
     // A zero term has no exponent. Align only to a nonzero product.
     let e = if x == 0. {
         ey

@@ -278,10 +278,8 @@ where
     }
 }
 
-// Public, cleaner entry point to the skew-tridiagonal solver. The
-// `sktdsmx` function above ended up with the failed-derivation
-// dead-code that triggers an unreachable!() and panics; we route the
-// real callers through `forward_julia_style` + `backward_julia_style`.
+// Keep the original reciprocal multiplication order unless a
+// two-component subnormal pivot requires direct division.
 pub(crate) fn solve_sktd<T>(vt: &[T], b: &SqMat<'_, T>, c: &mut SqMat<'_, T>)
 where
     T: Copy
@@ -381,25 +379,68 @@ fn solve_sktd_direct<T: BlasScalar>(
     divide: fn(T, T) -> T,
 ) {
     let n = b.n();
-    for j in 0..n {
-        // Retain the preceding numerator for a signed unit over a
-        // subnormal pivot. Its rounded reciprocal can overflow on
-        // multiplication where the direct quotient remains finite.
-        let mut numerator = b.get(0, j);
-        c.set(1, j, divide(numerator, -vt[0]));
-        for i in (2..n).step_by(2) {
-            let product = c
-                .get(i - 1, j)
-                .pivot_product(numerator, -vt[i - 2], vt[i - 1]);
-            numerator = b.get(i, j) - product;
-            c.set(i + 1, j, divide(numerator, -vt[i]));
+    for (rhs, out) in b
+        .as_slice()
+        .chunks_exact(n)
+        .zip(c.as_mut_slice().chunks_exact_mut(n))
+    {
+        solve_column::<T, false>(vt, rhs, out, divide);
+    }
+}
+
+// On replay, keep the original solution up to the first lost product
+// in each direction. Its correction must reach all subsequent rows.
+fn solve_column<T: BlasScalar, const REPLAY: bool>(
+    vt: &[T],
+    b: &[T],
+    c: &mut [T],
+    divide: fn(T, T) -> T,
+) {
+    let n = b.len();
+    // Keep the preceding numerator to avoid multiplying a rounded
+    // reciprocal of a two-component subnormal pivot (#1458).
+    let mut numerator = b[0];
+    let mut changed = !REPLAY;
+    if changed {
+        c[1] = divide(numerator, -vt[0]);
+    }
+    for i in (2..n).step_by(2) {
+        let previous = c[i - 1];
+        numerator = b[i] - previous.pivot_product(numerator, -vt[i - 2], vt[i - 1]);
+        if changed {
+            c[i + 1] = divide(numerator, -vt[i]);
         }
-        numerator = b.get(n - 1, j);
-        c.set(n - 2, j, divide(numerator, vt[n - 2]));
-        for i in (1..n - 2).rev().step_by(2) {
-            let product = c.get(i + 1, j).pivot_product(numerator, vt[i + 1], vt[i]);
-            numerator = b.get(i, j) + product;
-            c.set(i - 1, j, divide(numerator, vt[i - 1]));
+        if REPLAY {
+            changed |= crate::range::repair_step(
+                b[i],
+                previous,
+                -vt[i - 1],
+                -vt[i],
+                numerator,
+                &mut c[i + 1],
+            );
+        }
+    }
+    numerator = b[n - 1];
+    changed = !REPLAY;
+    if changed {
+        c[n - 2] = divide(numerator, vt[n - 2]);
+    }
+    for i in (1..n - 2).rev().step_by(2) {
+        let previous = c[i + 1];
+        numerator = b[i] + previous.pivot_product(numerator, vt[i + 1], vt[i]);
+        if changed {
+            c[i - 1] = divide(numerator, vt[i - 1]);
+        }
+        if REPLAY {
+            changed |= crate::range::repair_step(
+                b[i],
+                previous,
+                vt[i],
+                vt[i - 1],
+                numerator,
+                &mut c[i - 1],
+            );
         }
     }
 }
@@ -517,9 +558,41 @@ fn utu2inv_generic<T>(
         solve_sktd::<T>(vt, m, a);
     }
 
-    // Nonfinite values propagate to the end of their recurrence, even
-    // through a zero edge. Check only the two endpoints of each column
-    // before the triangular product can spread them to other entries.
+    // Detect a possible tiny factor after the fast solve, including
+    // the AVX2 path. A rounded product can become a normal value again
+    // after division, so neither finiteness nor the final range suffices.
+    if n >= 4 && vt.iter().step_by(2).any(|x| x.can_amplify()) {
+        let tiny_edge = vt
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .copied()
+            .any(crate::range::tiny_factor);
+        let tiny_entry = || {
+            a.as_slice()
+                .iter()
+                .fold(false, |found, &x| found | crate::range::tiny_factor(x))
+        };
+        if tiny_edge || tiny_entry() {
+            let divide = fsz.unwrap_or(if c_real {
+                T::julia_div
+            } else {
+                T::pivot_quotient
+            });
+            for (b, c) in m
+                .as_slice()
+                .chunks_exact(n)
+                .zip(a.as_mut_slice().chunks_exact_mut(n))
+            {
+                if tiny_edge || c.iter().copied().any(crate::range::tiny_factor) {
+                    solve_column::<T, true>(vt, b, c, divide);
+                }
+            }
+        }
+    }
+
+    // Nonfinite values propagate to the end of the recurrence,
+    // even through a zero edge (#1444).
     for (b, c) in m
         .as_slice()
         .chunks_exact(n)

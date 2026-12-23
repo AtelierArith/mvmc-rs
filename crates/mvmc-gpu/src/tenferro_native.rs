@@ -391,13 +391,12 @@ impl<'a, T: PfScalar> Ops<'a, T> {
     }
 
     /// One row of the skew-tridiagonal solve, across all columns and planes.
-    fn solve_row(
+    fn solve_row<const FORWARD: bool>(
         &mut self,
         b: &Tensor,
         previous: &Tensor,
         edge: &Tensor,
         pivot: &Tensor,
-        combine: fn(&mut Self, &Tensor, &Tensor) -> R<Tensor>,
         tiny: &mut TinyReciprocals,
     ) -> R<Tensor> {
         let mut product = self.mul(previous, edge)?;
@@ -410,20 +409,48 @@ impl<'a, T: PfScalar> Ops<'a, T> {
                 }
             }
         }
+        let combine = if FORWARD { Self::sub } else { Self::add };
         let numerator = combine(self, b, &product)?;
         let result = self.divide_row(&numerator, pivot, tiny)?;
-        if numerator.as_slice::<T>()?.iter().all(|v| v.finite()) {
+        let mut result = if numerator.as_slice::<T>()?.iter().all(|v| v.finite()) {
+            result
+        } else {
+            // A product can overflow before division by a large pivot (#1444).
+            // Factor out the divisor only for those entries. A genuinely
+            // unrepresentable inverse still fails at the batch boundary.
+            let finite = self.is_finite(&numerator)?;
+            let rhs = self.div(b, pivot)?;
+            let ratio = self.div(edge, pivot)?;
+            let correction = self.mul(previous, &ratio)?;
+            let recovered = combine(self, &rhs, &correction)?;
+            self.select(&finite, &result, &recovered)?
+        };
+        // Reuse the tensor division and its storage. Unlike overflow, a
+        // rounded-away product can leave a completely finite row (#1467).
+        let divisors = pivot.as_slice::<T>()?;
+        if !divisors.iter().any(|d| d.can_amplify()) {
             return Ok(result);
         }
-        // A product can overflow before division by a large pivot (#1444).
-        // Factor out the divisor only for those entries. A genuinely
-        // unrepresentable inverse still fails at the batch boundary.
-        let finite = self.is_finite(&numerator)?;
-        let rhs = self.div(b, pivot)?;
-        let ratio = self.div(edge, pivot)?;
-        let correction = self.mul(previous, &ratio)?;
-        let recovered = combine(self, &rhs, &correction)?;
-        self.select(&finite, &result, &recovered)
+        let edges = edge.as_slice::<T>()?;
+        let rhs = b.as_slice::<T>()?;
+        let prev = previous.as_slice::<T>()?;
+        let num = numerator.as_slice::<T>()?;
+        for (q, out) in result
+            .as_slice_mut::<T>()?
+            .chunks_exact_mut(self.n)
+            .enumerate()
+        {
+            let span = q * self.n..(q + 1) * self.n;
+            pfapack::range::repair_tridiagonal_row(
+                &rhs[span.clone()],
+                &prev[span.clone()],
+                if FORWARD { -edges[q] } else { edges[q] },
+                divisors[q],
+                &num[span],
+                out,
+            );
+        }
+        Ok(result)
     }
 
     fn inverse(&mut self, s: &Tensor, entries: &[Tensor], pivs: &[Tensor]) -> R<Tensor> {
@@ -456,14 +483,8 @@ impl<'a, T: PfScalar> Ops<'a, T> {
         for i in (2..n).step_by(2) {
             let bi = row(self, i)?;
             let previous = rows[i - 1].as_ref().expect("odd row computed");
-            rows[i + 1] = Some(self.solve_row(
-                &bi,
-                previous,
-                &vt[i - 1],
-                &entries[i],
-                Self::sub,
-                &mut tiny,
-            )?);
+            rows[i + 1] =
+                Some(self.solve_row::<true>(&bi, previous, &vt[i - 1], &entries[i], &mut tiny)?);
         }
         let bl = row(self, n - 1)?;
         rows[n - 2] = Some(self.divide_row(&bl, &vt[n - 2], &mut tiny)?);
@@ -473,7 +494,7 @@ impl<'a, T: PfScalar> Ops<'a, T> {
             let bi = row(self, iu)?;
             let previous = rows[iu + 1].as_ref().expect("even row computed");
             rows[iu - 1] =
-                Some(self.solve_row(&bi, previous, &vt[iu], &vt[iu - 1], Self::add, &mut tiny)?);
+                Some(self.solve_row::<false>(&bi, previous, &vt[iu], &vt[iu - 1], &mut tiny)?);
             i -= 2;
         }
         let refs: Vec<&Tensor> = rows

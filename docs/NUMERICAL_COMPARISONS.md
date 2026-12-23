@@ -910,6 +910,35 @@ detect this. Where the support uniquely determines the pairs and the
 exponents permit range loss, check the product against that matching.
 Preserve the backend's ordinary dense solve and zero-separator policy.
 
+### Small inverse components in a skew solve (#1467)
+
+Two rounding points can corrupt a normal inverse entry even when the
+Pfaffian is correct and both status codes indicate success.
+
+- In the [four-site solve](https://github.com/tmisawa/Julia-mVMC/issues/155),
+  the upper superdiagonal is `[2^800, 3h, h]`, with `h = 2^-275`.
+  The exact inverse has `B[0,3] = -3 × 2^-800`. Multiplying `3h` by
+  `2^-800` first gives 1.5 binary64 subnormal units, which rounds to two.
+  Dividing by `h` then produces a magnitude of `4 × 2^-800`. At
+  `h = 2^-274` the same intermediate is exact. Check both triangles
+  and both products `AB` and `BA` because only one half may be affected.
+- In the [six-site factorization](https://github.com/tmisawa/Julia-mVMC/issues/156),
+  the first rank-two update itself loses the half unit. After reversing
+  the site order with `-P A Pᵀ`, where `P` reverses every index, the
+  Pfaffian stays unchanged for even order. The inverse transforms as
+  `-P B Pᵀ`. Checking skew symmetry alone can miss an error in both halves.
+
+For the [mixed six-site control](https://github.com/tmisawa/Julia-mVMC/issues/155#issuecomment-7946680888)
+let `δ = q × 2^-1074` for integers from −2 to 2. Before reversing the
+sites, the cofactor gives `Re(B[3,4]) × 2^800 = 3 + 2q` to binary64
+precision. The imaginary part is zero or `2^-251`. A bound relative to
+the larger component would allow the smaller one to vanish. Compare
+components separately at 16 machine epsilons relative error, accounting
+for the complex products and divisions in this six-site block. Check both
+residuals against the same bound, scaling each entry by one plus the sum
+of the magnitudes of its dot-product terms. Keep the provider's explicit
+separator, mask and failure contracts separate from these successful cases.
+
 ### Resident sampler refactorization (#1455)
 
 The CUDA sampler can rebuild an invalid plane inside a thread block. On

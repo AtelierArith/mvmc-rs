@@ -54,6 +54,110 @@ impl TestScalar for Complex64 {
     }
 }
 
+/// A tiny real right-hand side in a skew solve with a large complex
+/// component (#1467). The remaining pairs do not affect the first six
+/// sites. Reverse with -P A Pᵀ to exercise the other solve order while
+/// preserving the Pfaffian, where P reverses every site index.
+pub fn small_rhs_plane<T: TestScalar>(n: usize, q: i32, phased: bool, reversed: bool) -> Vec<T> {
+    assert!(n >= 6 && n.is_multiple_of(2));
+    let h = 2_f64.powi(-275);
+    let delta = f64::from(q) * f64::from_bits(1);
+    let mut a = vec![T::zero(); n * n];
+    let mut put = |i: usize, j: usize, x: T| {
+        let (i, j) = if reversed {
+            (n - 1 - j, n - 1 - i)
+        } else {
+            (i, j)
+        };
+        a[i + n * j] = x;
+        a[j + n * i] = -x;
+    };
+    put(0, 1, T::from_pair(2_f64.powi(800), 0.));
+    put(1, 2, T::from_pair(6. * h, if phased { 1. / h } else { 0. }));
+    put(2, 3, T::from_pair(h, 0.));
+    put(3, 4, T::one());
+    put(4, 5, T::one());
+    put(0, 3, T::from_pair(0.5, 0.));
+    put(0, 5, T::from_pair(-0.5, 0.));
+    put(2, 5, T::from_pair(-delta, 0.));
+    for i in (6..n).step_by(2) {
+        put(i, i + 1, T::one());
+    }
+    a
+}
+
+/// Worst componentwise-scaled residual of AB and BA for a sparse skew
+/// input A. Use each dot product and one unit of I as its own scale.
+/// A global condition bound can conceal a lost multiplier. The two
+/// inverse triangles can come from different recurrences.
+pub fn skew_inverse_residuals<T: TestScalar>(a: &[T], b: &[f64], n: usize) -> [f64; 2] {
+    assert_eq!(a.len(), n * n);
+    assert_eq!(b.len(), a.len() * T::lanes());
+    let read = |i: usize, j: usize| {
+        let v = &b[(i + n * j) * T::lanes()..];
+        T::from_pair(v[0], if T::COMPLEX { v[1] } else { 0. })
+    };
+    let mut worst = [0_f64; 2];
+    let mut support = Vec::new();
+    for i in 0..n {
+        support.clear();
+        support.extend((0..n).filter(|&k| a[i + k * n] != T::zero()));
+        for j in 0..n {
+            let mut r = [if i == j { -T::one() } else { T::zero() }; 2];
+            let mut scale = [1.; 2];
+            for &k in &support {
+                let terms = [a[i + k * n] * read(k, j), read(j, k) * a[k + i * n]];
+                for t in 0..2 {
+                    r[t] = r[t] + terms[t];
+                    scale[t] += terms[t].modulus();
+                }
+            }
+            for t in 0..2 {
+                assert!(
+                    scale[t].is_finite() && r[t].modulus().is_finite(),
+                    "({i},{j})"
+                );
+                worst[t] = worst[t].max(r[t].modulus() / scale[t]);
+            }
+        }
+    }
+    worst
+}
+
+/// Check the two independent component scales in the mixed six-site
+/// cofactor. The inverse lanes are in column-major, interleaved order.
+pub fn check_small_rhs_inverse<T: TestScalar>(
+    a: &[T],
+    b: &[f64],
+    n: usize,
+    q: i32,
+    phased: bool,
+    reversed: bool,
+) {
+    let tag = (n, q, phased, reversed, T::COMPLEX);
+    assert!(b.iter().all(|x| x.is_finite()), "{tag:?}");
+    // Three factors in Pf and at most three nonzero terms in a row
+    // of the six-site block. Allow rounding of complex arithmetic.
+    let tol = 16. * f64::EPSILON;
+    let [ab, ba] = skew_inverse_residuals(a, b, n);
+    assert!(ab <= tol && ba <= tol, "{tag:?} AB={ab:e} BA={ba:e}");
+    // B34 = -(A01 A25 + A05 A12)/Pf. The denominator correction
+    // is below one ulp. For -P A Pᵀ, B'(n-5,n-4) equals B(3,4).
+    let re = f64::from(3 + 2 * q) * 2_f64.powi(-800);
+    let im = if phased { 2_f64.powi(-251) } else { 0. };
+    let r = if reversed { n - 5 } else { 3 };
+    for (i, j, sign) in [(r, r + 1, 1.), (r + 1, r, -1.)] {
+        let offset = T::lanes() * (i + n * j);
+        for (&x, y) in b[offset..][..T::lanes()].iter().zip([re, im]) {
+            assert!(
+                (x - sign * y).abs() <= tol * y.abs(),
+                "{tag:?} B({i},{j}) got {x:e}, expected {:e}",
+                sign * y
+            );
+        }
+    }
+}
+
 /// Four-by-four plane with Pfaffian `-z` and inverse entry (0,1) equal to
 /// `4 / z`. The first ZSKR2 step must cancel the two unit terms first.
 pub fn cancelling_plane<T: TestScalar>(z: T) -> [T; 16] {

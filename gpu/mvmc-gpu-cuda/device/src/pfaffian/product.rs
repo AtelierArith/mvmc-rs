@@ -1,7 +1,8 @@
 //! A pivot product can leave binary64's range and return on a later
-//! pivot (#1455, #1464). Only the multiplying lane carries the exponents.
-//! The two components have independent scales, so a large real part
-//! cannot erase a small imaginary part or vice versa.
+//! pivot (#1455, #1464). A tridiagonal solve can likewise magnify the
+//! low bits of a product through a later division (#1467). The two
+//! components carry independent exponents so a large real part cannot
+//! erase a small imaginary part or vice versa.
 
 use super::*;
 
@@ -11,10 +12,19 @@ pub(crate) struct PfScale {
     im: i32,
 }
 
-pub(crate) trait PivotProduct: Sized + core::ops::Mul<Output = Self> {
+pub(crate) trait PivotProduct:
+    Sized + core::ops::Mul<Output = Self> + core::ops::Div<Output = Self>
+{
     #[inline(always)]
     fn pf_product(self, pivot: Self, _scale: &mut PfScale, _last: bool) -> Self {
         self * pivot
+    }
+
+    /// Divide a tridiagonal solve numerator, keeping the original operands
+    /// available when a small divisor would magnify lost product bits.
+    #[inline(always)]
+    fn inverse_step(self, _rhs: Self, _previous: Self, _edge: Self, divisor: Self) -> Self {
+        self / divisor
     }
 }
 
@@ -80,6 +90,33 @@ impl PivotProduct for f64 {
         scale.re = p.exponent;
         p.value
     }
+
+    #[inline(always)]
+    fn inverse_step(self, rhs: Self, previous: Self, edge: Self, divisor: Self) -> Self {
+        if self.abs() < f64::MIN_POSITIVE
+            && divisor.abs() < 1.0
+            && divisor != 0.0
+            && tiny_product(previous, edge)
+        {
+            // Both nonzero multiplicands are smaller than 2^53. The unrounded
+            // numerator fits after a common shift, even with a nonzero RHS.
+            // Below 2^-512 we can also normalize two minimum subnormals.
+            let shift = if divisor.abs() < ldexp(1.0, -512) {
+                767
+            } else {
+                511
+            };
+            let s = ldexp(1.0, shift);
+            ((rhs * s) * s + (previous * s) * (edge * s)) / ((divisor * s) * s)
+        } else {
+            self / divisor
+        }
+    }
+}
+
+#[inline(always)]
+fn tiny_product(x: f64, y: f64) -> bool {
+    x != 0.0 && y != 0.0 && (x * y).abs() < f64::MIN_POSITIVE
 }
 
 /// Align two separately rounded products for a single component. A zero
@@ -134,10 +171,80 @@ impl PivotProduct for Complex {
         scale.im = im.exponent;
         rc(re.value, im.value)
     }
+
+    #[inline(always)]
+    fn inverse_step(self, rhs: Self, x: Self, y: Self, divisor: Self) -> Self {
+        // A normal imaginary part cannot certify the real part, or vice
+        // versa. In particular 3 * 2^-1075 rounds to 4 * 2^-1075 even
+        // when the other component of the same product is normal (#1467).
+        let re = self.re.abs() < f64::MIN_POSITIVE
+            && (tiny_product(x.re, y.re) || tiny_product(x.im, y.im));
+        let im = self.im.abs() < f64::MIN_POSITIVE
+            && (tiny_product(x.re, y.im) || tiny_product(x.im, y.re));
+        if (re || im) && divisor.max_component() < 1.0 && !rc_zero(divisor) && self.finite() {
+            recover_step(self, rhs, x, y, divisor, re, im)
+        } else {
+            self / divisor
+        }
+    }
+}
+
+/// Re-evaluate just one component of rhs + x*y. If it was already exact,
+/// retain the ordinary numerator and the original Smith division.
+#[inline(always)]
+fn restore_lane(
+    lost: bool,
+    value: f64,
+    rhs: f64,
+    (a, b): (f64, f64),
+    (c, d): (f64, f64),
+) -> (Term, bool) {
+    if lost {
+        let product = component(a, b, c, d, PfScale::default(), false);
+        let corrected = sum(term(rhs, 1.0, 0), product, false);
+        if ldexp(value, -corrected.exponent) != corrected.value {
+            return (corrected, true);
+        }
+    }
+    (Term { value, exponent: 0 }, false)
+}
+
+/// Divide by d using the independently scaled numerator and |d|^2.
+/// Retain the Smith result for any unaffected component.
+#[inline(never)]
+fn recover_step(
+    numerator: Complex,
+    rhs: Complex,
+    x: Complex,
+    y: Complex,
+    d: Complex,
+    re: bool,
+    im: bool,
+) -> Complex {
+    let ordinary = numerator / d;
+    let (r, changed_re) = restore_lane(re, numerator.re, rhs.re, (x.re, y.re), (-x.im, y.im));
+    let (i, changed_im) = restore_lane(im, numerator.im, rhs.im, (x.re, y.im), (x.im, y.re));
+    let norm = component(d.re, d.re, d.im, d.im, PfScale::default(), false);
+    let scale = PfScale {
+        re: r.exponent,
+        im: i.exponent,
+    };
+    let lane = |u, v, unchanged| {
+        if (!changed_re || u == 0.0) && (!changed_im || v == 0.0) {
+            unchanged
+        } else {
+            let n = component(r.value, u, i.value, v, scale, false);
+            ldexp(n.value / norm.value, n.exponent - norm.exponent)
+        }
+    };
+    rc(
+        lane(d.re, d.im, ordinary.re),
+        lane(-d.im, d.re, ordinary.im),
+    )
 }
 
 #[inline(always)]
-unsafe fn edge<T: Copy>(a: *const T, n: i32, i: i32, j: i32) -> T {
+pub(super) unsafe fn edge<T: Copy>(a: *const T, n: i32, i: i32, j: i32) -> T {
     *a.at(min(i, j) + max(i, j) * n)
 }
 
