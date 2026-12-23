@@ -52,7 +52,7 @@ impl Source {
         } else if state.model.data.modpara.lanczos_mode != 0 {
             Self::Lanczos(exec.alloc_f64(w)?)
         } else {
-            Self::Detached(upload(exec, &vec![1i32; w])?)
+            Self::Detached(exec.upload_i32(&vec![1; w])?)
         })
     }
 

@@ -341,7 +341,8 @@ fn gpu_error(message: impl Into<String>) -> tenferro_tensor::Error {
     tenferro_tensor::Error::unsupported("resident Opt", message.into())
 }
 
-/// Byte-oriented kernel inputs, including short-lived pageable tables.
+/// Byte-oriented inputs such as u32 replay tapes. Complete signed tables
+/// and FP64 vectors go through the typed upload methods on `RawExec`.
 pub(crate) fn upload<T: Copy>(
     exec: &RawExec<'_, '_>,
     values: &[T],
@@ -666,7 +667,9 @@ impl State {
             // SR runs on C's 2*NPara real components in complex mode, on the
             // stacked [Re O; Im O] derivative rows (device/src/opt/complex.rs).
             let np = sr;
-            let alloc_i32 = |count: usize| exec.alloc_bytes((count * 4).max(1));
+            // Partially written scratch and the u32 RNG tape keep their
+            // zero-filled byte storage, including the one-byte empty slot.
+            let alloc_words = |count: usize| exec.alloc_bytes((count * 4).max(1));
             let sr_np = if derivatives { np } else { 0 };
             // SR-CG never forms the parameter Gram matrix (C stcopt_cg.c).
             let use_cg = derivatives && model.data.modpara.nsrcg != 0;
@@ -687,27 +690,25 @@ impl State {
             };
             Ok(Buffers {
                 parameters: std::sync::Arc::new(exec.upload_f64(&model.parameters)?),
-                flags: upload(exec, &model.flags)?,
-                pa: upload(exec, &model.pa)?,
-                pb: upload(exec, &model.pb)?,
-                sa: upload(exec, &model.sa)?,
-                sb: upload(exec, &model.sb)?,
+                flags: exec.upload_i32(&model.flags)?,
+                pa: exec.upload_i32(&model.pa)?,
+                pb: exec.upload_i32(&model.pb)?,
+                sa: exec.upload_i32(&model.sa)?,
+                sb: exec.upload_i32(&model.sb)?,
                 cs: exec.upload_f64(&model.cs)?,
                 cc: exec.upload_f64(&model.cc)?,
                 ss: exec.upload_f64(&model.ss)?,
-                columns: upload(exec, &model.columns)?,
-                xyz: upload(exec, &model.coordinates)?,
+                columns: exec.upload_i32(&model.columns)?,
+                xyz: exec.upload_i32(&model.coordinates)?,
                 coefficients: exec.upload_f64(&model.coefficients)?,
-                operators: upload(
-                    exec,
-                    &[model.operators.as_slice(), model.nbody.as_slice()].concat(),
-                )?,
+                operators: exec
+                    .upload_i32(&[model.operators.as_slice(), model.nbody.as_slice()].concat())?,
                 energies: exec.upload_f64(&model.energies)?,
                 fix: exec.upload_f64(&model.fix)?,
-                lookup: alloc_i32(w * 2 * model.ns)?,
-                counts: alloc_i32(w * geom.nproj)?,
+                lookup: alloc_words(w * 2 * model.ns)?,
+                counts: alloc_words(w * geom.nproj)?,
                 ratio_planes: (model.nq > 1 && model.backflow.is_empty())
-                    .then(|| alloc_i32(w * model.nq))
+                    .then(|| alloc_words(w * model.nq))
                     .transpose()?,
                 overlaps: exec.alloc_f64(w * lanes)?,
                 logs: exec.alloc_f64(w)?,
@@ -720,12 +721,12 @@ impl State {
                 variance: exec.alloc_f64(sr_np)?,
                 cutoff: exec.alloc_f64(1)?,
                 rhs: exec.alloc_f64(sr_np)?,
-                info: alloc_i32(2)?,
+                info: alloc_words(2)?,
                 workspace: exec.alloc_f64(workspace_len)?,
                 workspace_len,
                 reweight: if model.data.modpara.reweight == 1 {
                     Some(ReweightBuffers {
-                        rebuild_all: upload(exec, &vec![1i32; w * model.nq])?,
+                        rebuild_all: exec.upload_i32(&vec![1; w * model.nq])?,
                         weights: exec.alloc_f64(samples)?,
                         total: exec.alloc_f64(1)?,
                     })
@@ -734,10 +735,10 @@ impl State {
                 },
                 history: exec.alloc_f64(config.nsteps)?,
                 restart: restart::Window::allocate(exec, &model)?,
-                initial_tape: alloc_i32(w * (n + 2 * model.ns + 16))?,
-                initial_scratch: alloc_i32(w * (n + model.ns))?,
-                candidate: alloc_i32(w)?,
-                remaining: alloc_i32(1)?,
+                initial_tape: alloc_words(w * (n + 2 * model.ns + 16))?,
+                initial_scratch: alloc_words(w * (n + model.ns))?,
+                candidate: alloc_words(w)?,
+                remaining: alloc_words(1)?,
                 cg: cg_layout
                     .as_ref()
                     .map(|layout| layout.allocate(exec, w))
@@ -747,7 +748,7 @@ impl State {
         .map_err(|e| e.to_string())?;
         if !model.backflow.is_empty() {
             let table = with_raw_exec(backend, "mvmc.opt.backflow", |exec| {
-                upload(exec, &model.backflow)
+                exec.upload_i32(&model.backflow)
             })
             .map_err(|e| e.to_string())?;
             resident.backflow = Some((table, buffers.parameters.clone()));
@@ -2134,13 +2135,8 @@ impl State {
             let mut cg_fallback = vec![];
             let mut cg_no_active = vec![];
             if let Some(cg) = &self.buffers.cg {
-                cg_iterations = vec![0; self.steps];
-                let mut fallback = vec![0; self.steps];
-                // SAFETY: one i32 per optimization step in each buffer.
-                unsafe {
-                    exec.download(&mut cg_iterations, exec.ptr(&cg.iterations)?)?;
-                    exec.download(&mut fallback, exec.ptr(&cg.fallback)?)?;
-                }
+                cg_iterations = exec.download_i32(&cg.iterations, self.steps)?;
+                let fallback = exec.download_i32(&cg.fallback, self.steps)?;
                 cg_fallback = fallback
                     .into_iter()
                     .map(|s| (s != i32::MIN).then_some(s))

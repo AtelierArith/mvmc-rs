@@ -20,7 +20,7 @@ use mvmc_core::sr::cg::{
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use tenferro_ext::raw_exec::raw_exec_counters;
+use tenferro_ext::raw_exec::{raw_exec_counters, RawExecCounters};
 
 const EPS: f64 = f64::EPSILON;
 
@@ -894,6 +894,19 @@ fn config(walkers: usize, interval: usize) -> OptConfig {
     }
 }
 
+fn expected_result_traffic(state: &State, failed: bool) -> RawExecCounters {
+    // One status word comes first. Success also returns parameters, one
+    // FP64 energy and two i32 solver codes per step. Each read waits once.
+    let payload = 8 * (state.model.sr_dimension() + 2 * state.steps) as u64;
+    RawExecCounters {
+        scopes: 1,
+        download_calls: if failed { 1 } else { 5 },
+        download_bytes: if failed { 4 } else { 4 + payload },
+        synchronizations: if failed { 2 } else { 6 },
+        ..Default::default()
+    }
+}
+
 /// Sample, then solve on the device and on the CPU, with an optional edit of
 /// the observed device state. `NSRCGAbortOnFail 0` keeps a solve that fails
 /// (C 1.4.0 status `-(max_iter+1)` or a breakdown) inspectable instead of
@@ -1041,7 +1054,7 @@ fn resident_cg_reports_empty_active_sets_once() {
         let before_result = raw_exec_counters();
         let result = state.result(&mut backend).unwrap();
         let result_traffic = raw_exec_counters() - before_result;
-        assert_eq!(result_traffic.download_calls, 5);
+        assert_eq!(result_traffic, expected_result_traffic(&state, false));
         assert_eq!(result.cg_iterations, [0; 4], "{tag}");
         assert_eq!(result.cg_fallback, [None; 4], "{tag}");
         assert_eq!(result.cg_no_active, [empty; 4], "{tag}");
@@ -1305,14 +1318,20 @@ fn resident_cg_failed_solve_aborts_by_default() {
         assert_eq!((ist[1], ist[4]), (0, -1), "{tag}: C 1.4.0 status -(0+1)");
         let expected = if fallback { -1 } else { i32::MIN };
         assert_eq!(srinfo, [-1, expected], "{tag}: info and fallback status");
+        let start = raw_exec_counters();
+        let result = state.result(backend);
+        assert_eq!(
+            raw_exec_counters() - start,
+            expected_result_traffic(&state, abort)
+        );
         if abort {
             close("unpublished NaN update", &after, &before, 0.0, 0.0);
-            let error = state.result(backend).unwrap_err();
+            let error = result.unwrap_err();
             assert!(error.contains("device status 8"), "{tag}: {error}");
         } else {
             // x = 0 is finite: C continues and the update adds zeros; the
             // gauge then renormalizes as after any step.
-            let result = state.result(backend).unwrap();
+            let result = result.unwrap();
             assert_eq!(result.cg_iterations, [-1]);
             assert_eq!(result.cg_fallback, [Some(-1)]);
         }

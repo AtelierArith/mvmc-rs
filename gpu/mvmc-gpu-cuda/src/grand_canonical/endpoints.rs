@@ -170,11 +170,7 @@ impl GeneralGcEndpoints {
         let difference = exec.alloc_bytes(storage(layout.n_proj * size_of::<i32>())?)?;
         let device_weights = super::upload_complex(exec, weights)?;
         let matrix = super::upload_complex(exec, slater.as_slice())?;
-        let indices = exec.alloc_bytes(std::mem::size_of_val(terms.as_slice()))?;
-        // SAFETY: indices has exactly enough bytes for the packed i32 table.
-        unsafe {
-            exec.upload(exec.ptr(&indices)?, &terms)?;
-        }
+        let indices = exec.upload_i32(&terms)?;
         let parameters = exec.upload_f64(&params)?;
         Ok(Self {
             orbitals,

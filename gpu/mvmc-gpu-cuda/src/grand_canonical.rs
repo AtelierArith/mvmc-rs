@@ -90,9 +90,7 @@ impl GeneralGcWalkers {
                 *entry = orbital;
             }
         }
-        let current = exec.alloc_bytes(cells * size_of::<i32>())?;
-        // SAFETY: initialization storage is exactly the size of the owned device table.
-        unsafe { exec.upload(exec.ptr(&current)?, &configurations)? };
+        let current = exec.upload_i32(&configurations)?;
         Ok(Self {
             orbitals,
             walkers,

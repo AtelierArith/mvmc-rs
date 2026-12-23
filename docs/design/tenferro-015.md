@@ -152,6 +152,44 @@ do
 done
 ```
 
+### Model tables and SR-CG results on CUDA (#1485)
+
+Twenty more initialization sites use the interval sampler's `upload_i32`.
+Each source supplies every element of a new tensor. Empty inputs retain a
+non-null, zero-initialized sentinel with zero logical bytes and no upload.
+For example, BackFlow packs the orbital mapping and signs into one table
+and leaves the four ordinary maps empty.
+
+| Path | Complete signed inputs |
+|---|---|
+| [Opt](../../gpu/mvmc-gpu-cuda/src/opt.rs) | Optimization flags, four orbital maps, sparse columns and coordinates, combined operator and N-body records, the reweighting rebuild mask and BackFlow |
+| [PhysCal](../../gpu/mvmc-gpu-cuda/src/opt/physcal.rs) | Operator records, twist indices, corrected Green function pairs and the detached drift mask |
+| [Grand canonical](../../gpu/mvmc-gpu-cuda/src/grand_canonical.rs) | Initial walker rows, projection triples with the doublon-holon descriptor and neighbors, starting sectors, operators, derivative indices and SR flags |
+
+The Opt initialization and GC replay tapes contain u32 RNG words. They
+keep byte storage, as do device-only workspaces with partial writes.
+Copies into existing allocations and reads into caller-owned buffers
+retain their original ranges. In particular, GC SR reuses its complex
+parameter vector and Opt checks the stack status word before any results.
+
+[SR-CG](../../gpu/mvmc-gpu-cuda/src/opt/cg.rs) allocates two zero-filled
+i32 tensors of the requested positive step count. The device writes one
+iteration code and one fallback code per step. After a successful status
+check, Opt reads the energy and parameter tensors, then uses
+`Session::download_tensor` for both code vectors before decoding
+`NO_ACTIVE` and `i32::MIN`. Without restart output, this takes five
+downloads and six waits including scope exit. A failed status takes one
+four-byte download and two waits.
+
+To compare preparation time, run `gc_endpoint_preparation_traffic_and_latency`
+on the parent and candidate on each device, alternating their order. It
+reports a median over 101 preparations after 20 warmups for one and 64
+walkers. `resident_twist_repeats_without_sampling_transfers` measures both
+sampling and the complete PhysCal call. For the result boundary, use
+`resident_cg_reports_empty_active_sets_once` and
+`resident_cg_failed_solve_aborts_by_default` to check calls, bytes, waits
+and the solver codes on both success and failure.
+
 ### Nodal Lanczos and N-body Green functions (#1427)
 
 The CPU child matrix uses two nonconjugating tenferro `dot_general`

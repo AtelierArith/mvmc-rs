@@ -504,7 +504,7 @@ impl Measurement {
             .transpose()
             .map_err(|e| gpu_error(e).to_string())?;
         with_raw_exec(backend, "mvmc.physcal.prepare", |exec| {
-            let ops = upload(exec, &operators.ops)?;
+            let ops = exec.upload_i32(&operators.ops)?;
             let values = exec.alloc_f64(entries * lanes)?;
             let drift = (state.model.repair.logging && state.resident.backflow.is_some())
                 .then(|| drift::Source::prepare(exec, state))
@@ -522,7 +522,7 @@ impl Measurement {
             let means = exec.alloc_f64(capacity)?;
             let twist = if let Some((indices, phases)) = &twist_tables {
                 Some(TwistBuffers {
-                    indices: upload(exec, indices)?,
+                    indices: exec.upload_i32(indices)?,
                     phases: exec.upload_f64(phases)?,
                     count: twist_count,
                 })

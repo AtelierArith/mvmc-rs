@@ -1,6 +1,6 @@
 use super::*;
 use crate::{numerical_comparison, opt::upload};
-use tenferro_ext::raw_exec::{raw_exec_counters, with_raw_exec};
+use tenferro_ext::raw_exec::{raw_exec_counters, with_raw_exec, RawExecCounters};
 use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
 
 const ORBITALS: usize = 6;
@@ -64,7 +64,6 @@ pub(super) fn download<T: Copy + Default>(
 #[ignore = "requires CUDA; complete GC coefficient and parameter uploads"]
 fn gc_complete_upload_owns_coefficients_and_supports_empty_inputs() {
     use num_complex::Complex64;
-    use tenferro_ext::raw_exec::RawExecCounters;
 
     let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     with_raw_exec(&mut backend, "test.gc.complex_upload", |exec| {
@@ -100,13 +99,23 @@ fn fixed_general_proposals_and_commits_match_c() {
     let endpoints: Vec<_> = cases.iter().flat_map(|case| case.endpoint).collect();
     let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     with_raw_exec(&mut backend, "test.gc.fixed_moves", |exec| {
+        let start = raw_exec_counters();
         assert!(GeneralGcWalkers::new(exec, ORBITALS / 2, &[&[0]]).is_err());
         assert!(GeneralGcWalkers::new(exec, ORBITALS / 2, &[&[0, 0]]).is_err());
         assert!(GeneralGcWalkers::new(exec, ORBITALS / 2, &[&[0, ORBITALS as i32]]).is_err());
         let mut state = GeneralGcWalkers::new(exec, ORBITALS / 2, &initial)?;
+        let cells = STRIDE * cases.len();
+        assert_eq!(
+            raw_exec_counters() - start,
+            RawExecCounters {
+                upload_calls: 1,
+                upload_bytes: (cells * size_of::<i32>()) as u64,
+                ..Default::default()
+            }
+        );
         let words = upload(exec, &words)?;
         let endpoints = upload(exec, &endpoints)?;
-        let original = download::<i32>(exec, state.current())?;
+        let original = exec.download_i32(state.current(), cells)?;
         let proposal = state.propose_with_tape(exec, &words)?;
         let candidates = download::<i32>(exec, proposal.candidate())?;
         let moves = download::<i32>(exec, proposal.moves())?;
@@ -241,7 +250,6 @@ fn general_model(
 fn gc_endpoint_tables_outlive_their_host_inputs() {
     use num_complex::Complex64 as C;
     use std::mem::size_of_val;
-    use tenferro_ext::raw_exec::RawExecCounters;
 
     let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     with_raw_exec(&mut backend, "test.gc.endpoint_tables", |exec| {
@@ -296,6 +304,20 @@ fn gc_endpoint_tables_outlive_their_host_inputs() {
             slater.as_mut_slice().fill(C::ZERO);
             assert_eq!(download::<C>(exec, &model.weights)?, weights);
             assert_eq!(download::<C>(exec, &model.slater)?, matrix);
+            // Even a projection-free endpoint includes the three DH
+            // descriptor words after the projection triples.
+            let layout = data.projection_layout();
+            let dh = 3 * model.nterms as usize;
+            let len = dh + 3 + 4 * (2 * layout.n_dh2 + 4 * layout.n_dh4);
+            let terms = exec.download_i32(&model.terms, len)?;
+            assert_eq!(
+                terms[dh..dh + 3],
+                [
+                    layout.n_dh2 as i32,
+                    layout.n_dh4 as i32,
+                    layout.dh2_offset as i32
+                ]
+            );
             assert_ne!(exec.ptr(&model.parameters)?, 0);
             assert_eq!(download::<f64>(exec, &model.parameters)?, expected);
         }

@@ -111,7 +111,7 @@ impl Device {
             hg: exec
                 .alloc_f64(state.resident.sampler.geom.walkers * greens * state.model.lanes())?,
             indices: (!indices.is_empty())
-                .then(|| upload(exec, &indices))
+                .then(|| exec.upload_i32(&indices))
                 .transpose()?,
         }))
     }
