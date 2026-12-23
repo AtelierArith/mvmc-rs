@@ -31,6 +31,10 @@ device source generator is needed.
 
 ## Check the build without a GPU
 
+From the repository root, `bash scripts/check_rust_sources.sh` checks
+tracked application files for native sources, prebuilt device images
+and embedded CUDA C++ kernels. CI runs this check independently of Cargo.
+
 Run these commands in `gpu/mvmc-gpu-cuda`. The host tests inspect all
 compiled signatures against [the launch contract](tests/fixtures/kernel_abi.txt).
 They also reject unresolved functions and device traps. Update the
