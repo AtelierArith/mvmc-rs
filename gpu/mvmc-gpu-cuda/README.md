@@ -78,7 +78,7 @@ cargo nextest run --locked --workspace --all-features --run-ignored all \
 
 ## Execution and numerical checks
 
-- tenferro 0.15.1 owns the device, tensors, raw sessions and stream.
+- tenferro 0.17.0 owns the device, tensors, raw sessions and stream.
   Its source-module API cannot load precompiled Rust PTX. The
   [PTX adapter](../tenferro-ext/src/raw_exec/ptx.rs) uses the CUDA driver
   to load that image and resolve the requested functions on the session.

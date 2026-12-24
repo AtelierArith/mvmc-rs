@@ -296,7 +296,7 @@ pub fn rebuild(data: &ExpertModeData, ele_num: &[i64], matrix: &mut SlaterMatrix
 }
 
 // C BFStableFactor uses (-1)^(Ne*(Ne-1)/2) det F for the normal block.
-// tenferro 0.15 CPU uses tlinalg 0.16 lu.rs (P F = L U). Solve L Y = P, U X = Y.
+// tenferro 0.17 CPU uses tlinalg 0.17 lu.rs (P F = L U). Solve L Y = P, U X = Y.
 // Keep one serial engine on each worker across proposal and commit calls.
 thread_local! {
     static ENGINE: std::cell::RefCell<crate::tenferro_engine::SerialEngine> =

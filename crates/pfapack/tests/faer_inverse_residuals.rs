@@ -136,7 +136,7 @@ fn subnormal_reciprocal_can_recover_from_the_original_upper_triangle() {
         let pf = match provider.rebuild_upper::<false>(&mut a, &mut lower, &mut work, |_| true) {
             Ok(pf) => pf,
             Err(PfaffianError::NonFiniteInverse | PfaffianError::NumericalFailure) => {
-                // colmat 0.36 can round the reciprocal to infinity. The
+                // colmat 0.37 can round the reciprocal to infinity. The
                 // sampler must still own an untouched C-order fallback.
                 assert_eq!(a, input);
                 let mut mat = SqMat::new(&mut a, n);

@@ -782,7 +782,7 @@ pub fn dot_general_f64_into<B: Engine + ?Sized>(
     // A view destination would stage a full product and copy it back on CUDA.
     let out = TensorWrite::Tensor(out.f64_tensor_mut()?);
     with_cuda_engine(session, |cuda| {
-        // tenferro 0.15.1 skips the destination check when zero_into has
+        // tenferro 0.17.0 skips the destination check when zero_into has
         // nothing to fill. A foreign allocation must not trigger cuBLAS replay.
         if empty && out.as_read().allocation_domain() != Some(cuda.runtime().allocation_domain_id())
         {

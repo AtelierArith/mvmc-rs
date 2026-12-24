@@ -1,6 +1,6 @@
 //! Two-rank exchange on the current tenferro streams.
 //!
-//! tenferro-gpu 0.15 CudaRuntime::copy_to locks both runtimes and allocates
+//! tenferro-gpu 0.17 CudaRuntime::copy_to locks both runtimes and allocates
 //! a new tensor. Both locks are already held by our long-lived raw scopes.
 //! Session::copy_bytes only accepts local pointers. Use portable pinned DMA
 //! for disjoint packet ranges, including on devices without direct peer access.

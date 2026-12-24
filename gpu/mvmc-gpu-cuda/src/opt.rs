@@ -145,7 +145,7 @@ pub(crate) fn with_runtime<T>(
         CudaEngine::open(id).map_err(|e| e.to_string())
     };
     if !CACHE_READY.get() {
-        // tenferro 0.15 destroys cuTENSOR plans inside a raw scope. Register
+        // tenferro 0.17 destroys cuTENSOR plans inside a raw scope. Register
         // its per-thread scope tracking before the cache so that on Linux
         // the engines are destroyed first, while that tracking is still live.
         let engine = open()?;

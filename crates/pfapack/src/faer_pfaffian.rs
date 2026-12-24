@@ -78,7 +78,7 @@ impl ComplexPfaffianWorkspace {
     }
 }
 
-// colmat 0.36 reduces pivots in a private SIMD tree. A nonzero
+// colmat 0.37 reduces pivots in a private SIMD tree. A nonzero
 // subnormal intermediate can lose significant bits before a later
 // multiplication restores the range (#1462). Check only products
 // certified by the sparsity pattern. A dense plane needs at most

@@ -13,7 +13,7 @@ publish = false
 [dependencies]
 num-complex = { workspace = true }
 libm = "0.2"
-# Shared-factor Pfaffian and inverse from the same provider as tenferro 0.15.
+# Shared-factor Pfaffian and inverse from the same provider as tenferro 0.17.
 colmat = { workspace = true, optional = true }
 
 [dev-dependencies]
