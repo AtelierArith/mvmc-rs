@@ -1,4 +1,4 @@
-//! Rust PTX on tenferro's stream. The 0.15.1 raw module API accepts CUDA
+//! Rust PTX on tenferro's stream. The 0.17.0 raw module API accepts CUDA
 //! source for NVRTC. It cannot load PTX produced by the Rust device build.
 
 use std::borrow::Cow;

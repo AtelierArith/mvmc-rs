@@ -135,7 +135,7 @@ impl TransferScratch {
         let shape = [terms, n_qp];
         let count = terms * n_qp;
         // Keep the single contiguous dot for one output. For multiple outputs,
-        // tenferro 0.15 reduces a contiguous [electron, term, QP] tensor with a
+        // tenferro 0.17 reduces a contiguous [electron, term, QP] tensor with a
         // different addition tree. Stream [term, QP] products in electron order.
         let single = count == 1;
         let tile = [if single { n_size } else { 1 }, terms, n_qp];
@@ -906,7 +906,7 @@ mod layout_tests {
             assert_eq!(scratch.ratio.len(), count);
             // With multiple outputs, 2^60 + 1 rounds to 2^60 before
             // cancellation in slot 16. For the original one-output dot,
-            // tenferro 0.15 (strided-basic 0.18) combines slots 0 and 16
+            // tenferro 0.17 (strided-basic 0.19) combines slots 0 and 16
             // in one lane, so slot 1 survives. The moved slot contributes
             // exactly 2 in both cases. Reordering either path is visible.
             for (t, &projected) in new_ip.host_data().unwrap().iter().enumerate() {

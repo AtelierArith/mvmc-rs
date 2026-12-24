@@ -1072,7 +1072,8 @@ the parameter update.
 ### Direct SR Cholesky on tenferro 0.13.0 (#860)
 
 The comparison below records the 0.13.0 investigation. The
-[current GPU workspace](../../gpu/mvmc-gpu-cuda/Cargo.toml) pins tenferro 0.15.1.
+[current GPU workspace](../../gpu/mvmc-gpu-cuda/Cargo.toml) pins tenferro 0.17.0
+(see the [0.17 audit](tenferro-017.md)).
 Resident direct SR keeps the upper-triangle `Dpotrf/Dpotrs` sequence in
 `tenferro-ext`. Its two device status words are consumed by `opt_update`
 on the same stream before parameters can be published. The production

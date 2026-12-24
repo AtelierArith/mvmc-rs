@@ -501,10 +501,11 @@ To apply it:
   Otherwise prefer in-repo kernels.
 
 The [0.15 audit](design/tenferro-015.md) records the 2026-12-19 request
-to prefer equivalent upstream APIs across CPU and CUDA (#1376). Use a
-single tenferro release for the workspace, CUDA adapter and active
-Pfaffian benchmark. Preserve the reference generators, operation order
-and device ownership when selecting an API.
+to prefer equivalent upstream APIs across CPU and CUDA (#1376). The
+[0.17 audit](design/tenferro-017.md) records the update to tenferro 0.17.0
+and colmat 0.37.0. Use a single tenferro release for the workspace, CUDA
+adapter and active Pfaffian benchmark. Preserve the reference generators,
+operation order and device ownership when selecting an API.
 
 ## Rust on the GPU (2026-12-22, #1463)
 
@@ -515,7 +516,7 @@ Keep that code out of builds, tests and runtime kernel generation.
 
 Build the [device crate](../gpu/mvmc-gpu-cuda/README.md) with Rust's
 NVPTX backend. The optional host workspace uses stable Rust and tenferro
-0.15.1 for tensor storage, contractions, device selection, sessions and
+0.17.0 for tensor storage, contractions, device selection, sessions and
 stream ownership. The driver accepts Rust PTX on that stream through the
 adapter in `gpu/tenferro-ext`. The public tenferro module interface
 compiles source with NVRTC and has no entry for an existing PTX program.
@@ -546,7 +547,9 @@ the CPU provider is the published `colmat` 0.36.0. It supplies the shared
 Pfaffian and inverse operation requested in tensor4all/colmat-rs#389. tenferro
 0.15 uses this library but exposes no Pfaffian tensor operation. The CPU
 adapter calls colmat directly and preserves the existing dispatch thresholds,
-sign conventions and C-order error recovery.
+sign conventions and C-order error recovery. The [0.17 update](design/tenferro-017.md)
+moves the workspace to tenferro 0.17.0 and colmat 0.37.0; the Pfaffian module
+is unchanged and the same dispatch thresholds and error recovery remain.
 
 ## Resident GPU exchange updates (2026-11-21, #739)
 

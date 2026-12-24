@@ -73,7 +73,7 @@ separately.
   Stream capture is unsupported because a graph could replay a copy
   after the source has been released. If the driver cannot establish
   completion or run the release, those sources stay allocated.
-* tenferro 0.15.1 `upload_pending` submits a separate tensor transfer
+* tenferro 0.17.0 `upload_pending` submits a separate tensor transfer
   outside a raw session. `Session::upload_bytes` allocates new scratch.
   Neither API writes directly to a range of an existing tensor in the
   active session. Two-rank exchange keeps its event-ordered pinned copies
@@ -142,7 +142,7 @@ scope and `device.rs`) are not vendored; see the origin commit above.
 * Since #1463, application kernels are compiled by Rust's NVPTX backend.
   The PTX records the target architecture and rounding choices. The device
   code uses explicit fused multiply-add for the operations that require it.
-  tenferro-gpu 0.15.1's `Session::module` accepts CUDA source and internally
+  tenferro-gpu 0.17.0's `Session::module` accepts CUDA source and internally
   invokes NVRTC. It has no input for an existing Rust PTX image. The adapter
   therefore uses `cuModuleLoadData` and `cuLaunchKernel` within tenferro's
   raw session. Tenferro's own GPU operations may still require NVRTC.
@@ -158,7 +158,7 @@ scope and `device.rs`) are not vendored; see the origin commit above.
   `with_current_context` for destruction, even after a worker-thread change.
   Finish asynchronous submissions before calling `clear_vendor_resources`.
 * The CUDA Pfaffian kernels still supply paired skew pivots, per-plane
-  validity and the inverse sign used by the sampler. The public 0.15
+  validity and the inverse sign used by the sampler. The public 0.17
   tensor API lacks a matching batched CUDA operation
   ([upstream request](https://github.com/tensor4all/tenferro-rs/issues/2991)).
   The FP64 solver exposes device status, and cuRAND preserves the Julia

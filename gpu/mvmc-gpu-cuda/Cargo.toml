@@ -11,8 +11,8 @@ default-members = ["."]
 
 [workspace.dependencies]
 # Keep the exact tenferro versions in sync with the CPU workspace.
-tenferro-gpu = { version = "=0.15.1", features = ["cuda"] }
-tenferro-tensor = { version = "=0.15.1", default-features = false }
+tenferro-gpu = { version = "=0.17.0", features = ["cuda"] }
+tenferro-tensor = { version = "=0.17.0", default-features = false }
 cudarc = { version = "0.19", default-features = false, features = ["driver", "dynamic-loading", "cuda-12080"] }
 
 [package]
@@ -47,7 +47,7 @@ cudarc = { workspace = true }
 # CPU batched Pfaffian reference of the resident interval tests.
 mvmc-gpu = { path = "../../crates/mvmc-gpu" }
 # Public CUDA Cholesky comparison (issue #860).
-tenferro-linalg = { version = "=0.15.1", default-features = false, features = ["cuda", "dtype-f64"] }
+tenferro-linalg = { version = "=0.17.0", default-features = false, features = ["cuda", "dtype-f64"] }
 
 # Linking tenferro can exhaust hosted-runner disk: keep debuginfo off.
 [profile.dev]

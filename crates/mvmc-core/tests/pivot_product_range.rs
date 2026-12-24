@@ -134,7 +134,7 @@ fn pivot_products_restore_disjoint_and_connected_powers_of_two() {
 #[cfg(feature = "faer-pfaffian")]
 #[test]
 fn recover_a_nonzero_rounded_product_at_both_provider_cutovers() {
-    // colmat 0.36 combines the first and third pivots. Their exact
+    // colmat 0.37 combines the first and third pivots. Their exact
     // product is 1.5 subnormal quanta, so a plain product rounds to two.
     let x = 3. * 2_f64.powi(-800);
     let y = 2_f64.powi(275);
