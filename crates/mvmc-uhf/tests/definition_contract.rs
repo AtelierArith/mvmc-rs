@@ -113,8 +113,10 @@ fn odd_occupations_reuse_the_same_hamiltonian_without_stale_columns() {
         let def = definition(&dir).unwrap();
         assert_eq!(def.nsize, count);
         diag(&def, &mut state, &mut engine).unwrap();
-        assert_eq!(state.occupied.len(), n * count);
+        assert_eq!(state.occupied().len(), n * count);
+        let basis = state.occupied().as_ptr();
         green(&def, &mut state, &mut engine).unwrap();
+        assert_eq!(state.occupied().as_ptr(), basis);
         let trace: Complex64 = (0..n).map(|i| state.g[i * (n + 1)]).sum();
         let off_diagonal = if count == 1 { 0.5 } else { 0.0 };
         // Unit-scale 2x2 block, at most three orthonormal columns.
@@ -123,6 +125,11 @@ fn odd_occupations_reuse_the_same_hamiltonian_without_stale_columns() {
         assert!((state.g[1] + Complex64::I * off_diagonal).norm() < 32.0 * f64::EPSILON);
     }
     let mut mismatched = definition(&dir).unwrap();
+    mismatched.nsize = 1;
+    assert!(matches!(
+        green(&mismatched, &mut state, &mut engine),
+        Err(UhfError::Definition(_))
+    ));
     mismatched.nsite += 1;
     assert!(matches!(
         diag(&mismatched, &mut state, &mut engine),

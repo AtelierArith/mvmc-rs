@@ -73,13 +73,13 @@ pub fn output(
     println!("Energy and num are outputted to {head}_result.dat.");
 
     let mut text = String::new();
-    for (i, &value) in state.eigen_values.iter().take(def.nsite * 2).enumerate() {
+    for (i, &value) in state.eigen_values().iter().take(def.nsite * 2).enumerate() {
         let _ = writeln!(text, " {}  {} ", i + 1, c_fixed(value, 10));
     }
     write_file(&data_path(base, head, "_eigen.dat"), &text)?;
     println!("Eigenvalues are outputted to {head}_eigen.dat.");
 
-    let gap = state.eigen_values[def.nsize] - state.eigen_values[def.nsize - 1];
+    let gap = state.eigen_values()[def.nsize] - state.eigen_values()[def.nsize - 1];
     write_file(
         &data_path(base, head, "_gap.dat"),
         &format!("  {} \n", c_fixed(gap, 10)),
@@ -168,8 +168,9 @@ fn make_orbital_file(
                 .map_err(UhfError::OrbitalPairProduct)?;
         output_anti_parallel(def, &ap_fij, ns, false, rng, base, "fij")?;
     } else {
-        let fij = linalg::antisymmetric_orbital_pair_product(engine, n2, occupied, &state.occupied)
-            .map_err(UhfError::OrbitalPairProduct)?;
+        let fij =
+            linalg::antisymmetric_orbital_pair_product(engine, n2, occupied, state.occupied())
+                .map_err(UhfError::OrbitalPairProduct)?;
         if mode == OrbitalOutputMode::AntiParallelAndParallel {
             output_anti_parallel(def, &fij, n2, true, rng, base, "Fij")?;
             output_parallel(def, &fij, rng, base)?;

@@ -37,10 +37,9 @@ pub struct HfState {
     pub g_old: Vec<Complex64>,
     /// Mean-field Hamiltonian.
     pub ham: Vec<Complex64>,
-    /// Occupied eigenvectors U, shaped `[2N, Nsize]` in the eigensolver's gauge.
-    pub occupied: Vec<Complex64>,
-    /// Eigenvalues of the last diagonalisation.
-    pub eigen_values: Vec<f64>,
+    // Retain the eigensolver's host allocation and raw gauge through export.
+    eigenpairs: linalg::Eigenpairs,
+    occupied_columns: usize,
     /// Total energy of the last `cal_energy`.
     pub energy: f64,
     /// Mean absolute Green-function residual.
@@ -59,12 +58,31 @@ impl HfState {
             g: vec![zero; n2 * n2],
             g_old: vec![zero; n2 * n2],
             ham: vec![zero; n2 * n2],
-            occupied: vec![zero; n2 * def.nsize],
-            eigen_values: vec![0.0; n2],
+            // Preserve zero-filled output even when the iteration limit is zero.
+            eigenpairs: linalg::Eigenpairs {
+                vectors: tenferro_tensor::TypedTensor::from_host_vec_col_major(
+                    [n2, def.nsize],
+                    vec![zero; n2 * def.nsize],
+                )
+                .expect("initial UHF basis dimensions"),
+                values: tenferro_tensor::TypedTensor::from_host_vec_col_major([n2], vec![0.; n2])
+                    .expect("initial UHF spectrum dimensions"),
+            },
+            occupied_columns: def.nsize,
             energy: 0.0,
             rest: 0.0,
             num: 0.0,
         }
+    }
+
+    /// Occupied columns of the last eigensolve, contiguous in column-major order.
+    pub fn occupied(&self) -> &[Complex64] {
+        &self.eigenpairs.vectors.as_slice()[..self.n2 * self.occupied_columns]
+    }
+
+    /// Ascending eigenvalues of the last eigensolve.
+    pub fn eigen_values(&self) -> &[f64] {
+        self.eigenpairs.values.as_slice()
     }
 
     pub(crate) fn at(&self, row: usize, col: usize) -> Complex64 {
@@ -239,15 +257,8 @@ pub fn diag(
             "UHF state dimensions do not match the Hamiltonian or filling".into(),
         ));
     }
-    let result = linalg::eigh_upper(engine, n2, &state.ham)?;
-    state.eigen_values.clear();
-    state
-        .eigen_values
-        .extend_from_slice(result.values.as_slice());
-    state.occupied.clear();
-    state
-        .occupied
-        .extend_from_slice(&result.vectors.as_slice()[..n2 * def.nsize]);
+    state.eigenpairs = linalg::eigh_upper(engine, n2, &state.ham)?;
+    state.occupied_columns = def.nsize;
     Ok(())
 }
 
@@ -257,11 +268,16 @@ pub fn green(
     state: &mut HfState,
     engine: &mut CpuEngine,
 ) -> Result<(), UhfError> {
+    if def.nsize != state.occupied_columns {
+        return Err(UhfError::Definition(
+            "UHF filling changed since diagonalization".into(),
+        ));
+    }
     linalg::green_product(
         engine,
         state.n2,
         def.nsize,
-        &state.occupied,
+        &state.eigenpairs.vectors.as_slice()[..state.n2 * state.occupied_columns],
         &mut state.g_old,
     )?;
     std::mem::swap(&mut state.g, &mut state.g_old);
@@ -280,7 +296,7 @@ pub fn cal_energy(
     let g = |state: &HfState, a: usize, b: usize| state.at(a, b);
 
     let mut e_band = 0.0_f64;
-    for &value in state.eigen_values.iter().take(def.nsize) {
+    for &value in state.eigen_values().iter().take(def.nsize) {
         e_band += value;
     }
     // Intra U energy
