@@ -2,16 +2,26 @@ name: Rust GPU build
 on:
   pull_request:
     branches: [main]
-    paths:
+    paths: &cuda_paths
       - 'gpu/**'
+      # Local dependencies of the standalone host workspace, including dev-dependencies.
+      - 'crates/mvmc-core/**'
+      - 'crates/mvmc-expert-parsers/**'
+      - 'crates/mvmc-gpu/**'
+      - 'crates/pfapack/**'
+      - 'crates/sfmt19937/**'
+      - 'tests/support/**'
+      - 'tests/fixtures/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - '.github/actions/setup-rust-ci/**'
       - '.github/workflows/rust-device.yml'
       - 'scripts/run_cuda_gate.sh'
   push:
     branches: [main]
-    paths:
-      - 'gpu/**'
-      - '.github/workflows/rust-device.yml'
-      - 'scripts/run_cuda_gate.sh'
+    paths: *cuda_paths
 permissions:
   contents: read
 jobs:
