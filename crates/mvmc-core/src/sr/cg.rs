@@ -324,22 +324,20 @@ pub(crate) fn stochastic_opt_cg_step<R: Reducer + ?Sized>(
                 }
             }
         };
+        let (real, imag) = operator.stacked.split_at_mut(n_active * samples);
         if complex {
             crate::threading::for_each_chunk_pair_mut(
-                &mut operator.real_samples,
+                real,
                 n_active,
-                &mut operator.imag_samples,
+                imag,
                 n_active,
                 6 * n_active,
                 fill,
             );
         } else {
-            crate::threading::for_each_chunk_mut(
-                &mut operator.real_samples,
-                n_active,
-                3 * n_active,
-                |s, real| fill(s, real, &mut []),
-            );
+            crate::threading::for_each_chunk_mut(real, n_active, 3 * n_active, |s, real| {
+                fill(s, real, &mut [])
+            });
         }
     }
     let max_iterations = if data.modpara.nsr_opt_cg_max_iter > 0 {
@@ -518,18 +516,16 @@ pub type LocalCgProduct<'a> = dyn FnMut(
 
 /// Apply the covariance matrix from saved samples without materializing S.
 /// Sample matrices have shape [active component, sample] in column-major order.
+#[derive(Clone)]
 pub struct SampledSrOperator {
     /// Real part of the normalized component means.
     pub mean: Vec<f64>,
     /// Normalized component variances before diagonal regularization.
     pub diagonal: Vec<f64>,
-    /// Raw real parts of sqrt(weight)*O for active components.
-    pub real_samples: Vec<f64>,
-    /// Raw imaginary parts; empty for a real parameter layout.
-    pub imag_samples: Vec<f64>,
+    // Column-major [components, samples] real block and optional imaginary block.
+    stacked: Vec<f64>,
     components: usize,
     samples: usize,
-    complex: bool,
 }
 
 /// C 1.4.0 breakdown guard for `d.q` and the old `delta` (stcopt_cg_impl.c:540,567).
@@ -663,8 +659,7 @@ impl SampledSrOperator {
         max_iterations: usize,
         reducer: &R,
     ) -> Result<CgSolution, String> {
-        // One operand version per solve (issue #421) identifies its constant sampled
-        // matrices. The shared tenferro stage is acquired for each product, never held
+        // The shared tenferro stage is acquired for each product, never held
         // across the solve, so a collective wait cannot block other walkers from it.
         self.solve_with_product(
             variant,
@@ -696,13 +691,12 @@ impl SampledSrOperator {
     ) -> Result<CgSolution, String> {
         let n = self.components;
         assert_eq!(gradient.len(), n);
-        let version = crate::sr::tenferro::next_operand_version();
         // stcopt_cg_impl.c:492 evaluates these four factors left to right.
         let threshold = tolerance * tolerance * n as f64 * n as f64;
         let preconditioner =
             (variant == CgVariant::DiagScale).then(|| prepare_diagonal(&self.diagonal, shift));
         let mut apply = |z: &mut [f64], x: &mut [f64]| {
-            self.apply_with_product(local_product, version, z, x, inv_weight, shift, reducer)
+            self.apply_with_product(local_product, z, x, inv_weight, shift, reducer)
         };
         let mut solution = vec![0.0; n];
         let mut product = vec![0.0; n];
@@ -808,12 +802,27 @@ impl SampledSrOperator {
         Self {
             mean: vec![0.0; components],
             diagonal: vec![0.0; components],
-            real_samples: vec![0.0; components * samples],
-            imag_samples: vec![0.0; if complex { components * samples } else { 0 }],
+            stacked: vec![0.0; components * samples * if complex { 2 } else { 1 }],
             components,
             samples,
-            complex,
         }
+    }
+
+    /// Real sample columns in component-major storage within each sample.
+    pub fn real_samples(&self) -> &[f64] {
+        &self.stacked[..self.components * self.samples]
+    }
+    /// Imaginary sample columns, empty for a real solve.
+    pub fn imag_samples(&self) -> &[f64] {
+        &self.stacked[self.components * self.samples..]
+    }
+    /// Fill real sample columns before solving.
+    pub fn real_samples_mut(&mut self) -> &mut [f64] {
+        &mut self.stacked[..self.components * self.samples]
+    }
+    /// Fill imaginary sample columns before solving.
+    pub fn imag_samples_mut(&mut self) -> &mut [f64] {
+        &mut self.stacked[self.components * self.samples..]
     }
 
     /// Compute z = inv_weight*Re(O Oᴴ)*x - mean*(meanᵀx) + shift*diag*x.
@@ -841,10 +850,8 @@ impl SampledSrOperator {
         shift: f64,
         reducer: &R,
     ) -> Result<(), String> {
-        let version = crate::sr::tenferro::next_operand_version();
         self.apply_with_product(
             &mut |samples, x, z| crate::sr::tenferro::shared().cg_local_product(samples, x, z),
-            version,
             z,
             x,
             inv_weight,
@@ -853,12 +860,11 @@ impl SampledSrOperator {
         )
     }
 
-    /// [`Self::apply_with_reducer`] with an explicit local product and operand version.
+    /// [`Self::apply_with_reducer`] with an explicit local product.
     #[allow(clippy::too_many_arguments)]
     fn apply_with_product<R: Reducer + ?Sized>(
         &mut self,
         product: &mut LocalCgProduct<'_>,
-        version: u64,
         z: &mut [f64],
         x: &mut [f64],
         inv_weight: f64,
@@ -870,10 +876,6 @@ impl SampledSrOperator {
         assert_eq!(x.len(), n);
         assert_eq!(self.mean.len(), n);
         assert_eq!(self.diagonal.len(), n);
-        assert_eq!(self.real_samples.len(), n * self.samples);
-        if self.complex {
-            assert_eq!(self.imag_samples.len(), n * self.samples);
-        }
         if n == 0 {
             return Ok(());
         }
@@ -885,11 +887,9 @@ impl SampledSrOperator {
         } else {
             product(
                 &crate::sr::tenferro::CgSamples {
-                    real: &self.real_samples,
-                    imag: &self.imag_samples,
+                    stacked: &self.stacked,
                     components: n,
                     samples: self.samples,
-                    version,
                 },
                 x,
                 z,
@@ -1006,8 +1006,10 @@ mod collective_tests {
     #[test]
     fn missing_multi_rank_broadcast_fails_before_search_product_or_sample_mutation() {
         let mut operator = SampledSrOperator::new(2, 2, false);
-        operator.real_samples.copy_from_slice(&[1.0, 3.0, 2.0, 4.0]);
-        let samples = operator.real_samples.clone();
+        operator
+            .real_samples_mut()
+            .copy_from_slice(&[1.0, 3.0, 2.0, 4.0]);
+        let samples = operator.real_samples().to_vec();
         let mut search = [0.5, -1.0];
         let mut product = [123.0, 456.0];
         let error = operator
@@ -1022,7 +1024,7 @@ mod collective_tests {
         assert!(error.contains("real vector broadcast"));
         assert_eq!(search, [0.5, -1.0]);
         assert_eq!(product, [123.0, 456.0]);
-        assert_eq!(operator.real_samples, samples);
+        assert_eq!(operator.real_samples(), samples);
     }
 
     #[derive(Default)]
@@ -1044,7 +1046,9 @@ mod collective_tests {
     #[test]
     fn actual_cg_observer_records_boundaries_without_changing_the_solve() {
         let mut operator = SampledSrOperator::new(2, 2, false);
-        operator.real_samples.copy_from_slice(&[2.0, 1.0, 0.0, 1.0]);
+        operator
+            .real_samples_mut()
+            .copy_from_slice(&[2.0, 1.0, 0.0, 1.0]);
         let baseline = operator.solve(&[6.0, 4.0], 1.0, 0.0, 1e-14, 10);
         let observer = Rc::new(ActualObserver::default());
         let guard = install_cg_observer(observer.clone()).unwrap();
@@ -1087,7 +1091,7 @@ mod collective_tests {
         .join()
         .unwrap();
         let mut operator = SampledSrOperator::new(1, 1, false);
-        operator.real_samples[0] = 2.0;
+        operator.real_samples_mut()[0] = 2.0;
         operator.solve(&[4.0], 1.0, 0.0, 1e-14, 2);
         assert_eq!(*outer.iterations.borrow(), [0, 1]);
         drop(guard);
@@ -1147,7 +1151,9 @@ mod collective_tests {
     #[test]
     fn sampled_product_is_globally_summed_before_weight_mean_and_shift() {
         let mut operator = SampledSrOperator::new(2, 2, false);
-        operator.real_samples.copy_from_slice(&[1.0, 3.0, 2.0, 4.0]);
+        operator
+            .real_samples_mut()
+            .copy_from_slice(&[1.0, 3.0, 2.0, 4.0]);
         operator.mean.copy_from_slice(&[0.25, -0.5]);
         operator.diagonal.copy_from_slice(&[2.0, 3.0]);
         let reducer = RemoteSamples {

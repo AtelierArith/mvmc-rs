@@ -10,7 +10,7 @@
 //!
 //! [`TenferroSr`] uses tenferro contractions, Cholesky factorization and triangular
 //! solves for stages 1, 3 and 4. The process shares a CPU engine and reuses the
-//! constant CG operands across calls. In stage 2, [`assemble_s_g`] gathers the
+//! CG projection scratch across calls. In stage 2, [`assemble_s_g`] gathers the
 //! active block in C order with one product and one subtraction per entry.
 //!
 //! The former C-order implementation (BLAS `dgemm`/`dgemv`, LAPACK `dpotrf`/`dpotrs`, the
@@ -28,7 +28,6 @@
 //! difference is bounded by `samples * eps * sum_s |O_is| |O_js|` per entry; the reference
 //! tests use that bound with a safety factor.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use num_complex::Complex64;
@@ -101,16 +100,12 @@ pub struct SrAssembleInput<'a> {
 
 /// Saved-sample matrices of one CG solve, `[component, sample]` column-major.
 pub struct CgSamples<'a> {
-    /// Real parts.
-    pub real: &'a [f64],
-    /// Imaginary parts (empty for a real layout).
-    pub imag: &'a [f64],
+    /// Real columns followed by imaginary columns for complex data.
+    pub stacked: &'a [f64],
     /// Active components.
     pub components: usize,
-    /// Samples.
+    /// Number of physical samples.
     pub samples: usize,
-    /// Operand version: equal versions mean identical sample data (constant-operand cache key).
-    pub version: u64,
 }
 
 // ---------------------------------------------------------------------------------------
@@ -150,24 +145,13 @@ pub fn assemble_s_g(input: &SrAssembleInput<'_>, s: &mut [f64], g: &mut [f64]) {
 // tenferro implementation
 // ---------------------------------------------------------------------------------------
 
-/// Cached constant CG operand (`[components, samples (+ samples)]`), keyed by version.
-struct CgOperand {
-    version: u64,
-    components: usize,
-    samples: usize,
-    complex: bool,
-    tensor: TypedTensor<f64>,
-    /// One entry per sample column, overwritten by xᵀ O on each iteration.
-    projection: TypedTensor<f64>,
-}
-
-/// Counters for profiling and tests (calls per stage, uploads of cached operands).
+/// Counters for profiling sampled products.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TenferroStats {
     /// `cg_local_product` calls.
     pub cg_products: u64,
-    /// Constant CG operand uploads (cache misses).
-    pub cg_uploads: u64,
+    /// Allocations of the projection vector.
+    pub cg_projection_allocations: u64,
 }
 
 /// Column-major SR product on a derivative store shaped [components, sample columns].
@@ -220,11 +204,11 @@ const COMPLEX_SCALE_MIN: usize = 256;
 pub struct TenferroSr {
     engine: SerialEngine,
     sample_plans: Vec<([usize; 2], PreparedDot<f64>)>,
-    cg: Option<CgOperand>,
+    projection: Option<TypedTensor<f64>>,
     stats: TenferroStats,
 }
 
-/// The process-wide SR stages share an engine, sample plans and a CG operand.
+/// The process-wide SR stages share an engine, sample plans and projection scratch.
 pub(crate) fn shared() -> MutexGuard<'static, TenferroSr> {
     static SHARED: OnceLock<Mutex<TenferroSr>> = OnceLock::new();
     SHARED
@@ -332,12 +316,6 @@ pub(super) fn cg_divide(r: &[f64], divisor: &[f64], out: &mut [f64]) -> Result<(
         .map_err(|e| e.to_string())
 }
 
-/// Fresh version for the constant-operand cache ([`CgSamples::version`]).
-pub(crate) fn next_operand_version() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
 fn mirror_upper(s: &mut [f64], n: usize) {
     for j in 0..n {
         for i in j + 1..n {
@@ -358,7 +336,7 @@ impl TenferroSr {
         Self {
             engine: SerialEngine::new(),
             sample_plans: Vec::new(),
-            cg: None,
+            projection: None,
             stats: TenferroStats::default(),
         }
     }
@@ -582,34 +560,21 @@ impl TenferroSr {
             z.fill(0.0);
             return Ok(());
         }
-        let complex = !m.imag.is_empty();
-        let stale = self.cg.as_ref().is_none_or(|c| {
-            c.version != m.version
-                || c.components != m.components
-                || c.samples != m.samples
-                || c.complex != complex
-        });
-        if stale {
-            // Constant operand: [real | imag] side by side, so one pair of products gives
-            // O_r O_r^T x + O_i O_i^T x. Built once per solve (version counter).
-            let mut data = m.real.to_vec();
-            data.extend_from_slice(m.imag);
-            let cols = if complex { 2 * m.samples } else { m.samples };
-            let tensor = TypedTensor::from_vec_col_major(vec![m.components, cols], data)?;
-            self.cg = Some(CgOperand {
-                version: m.version,
-                components: m.components,
-                samples: m.samples,
-                complex,
-                tensor,
-                projection: TypedTensor::zeros([cols])?,
-            });
-            self.stats.cg_uploads += 1;
+        let cols = m.stacked.len() / m.components;
+        if !cols.is_multiple_of(m.samples)
+            || !(1..=2).contains(&(cols / m.samples))
+            || !m.stacked.len().is_multiple_of(m.components)
+        {
+            return Err(StageError("invalid stacked CG sample shape".into()));
         }
+        let shape = [m.components, cols];
+        let op = TypedTensorView::from_col_major(&shape, m.stacked)?;
+        if self.projection.as_ref().is_none_or(|y| y.shape() != [cols]) {
+            self.projection = Some(TypedTensor::zeros([cols])?);
+            self.stats.cg_projection_allocations += 1;
+        }
+        let y = self.projection.as_mut().expect("projection initialized");
         let vector = [m.components];
-        let cached = self.cg.as_mut().expect("operand just cached");
-        let op = &cached.tensor;
-        let y = &mut cached.projection;
         self.engine.exec(|engine| {
             let xt = TypedTensorView::from_col_major(&vector, &x[..m.components])?;
             // y = x^T O -> [cols]; z = O y -> [components]: one engine borrow per product.

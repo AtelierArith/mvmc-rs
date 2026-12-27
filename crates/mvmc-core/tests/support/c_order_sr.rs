@@ -93,7 +93,8 @@ impl COrderSr {
         if m.components == 0 {
             return;
         }
-        for (matrix, y) in [(m.real, &mut self.y_real), (m.imag, &mut self.y_imag)] {
+        let (real, imag) = m.stacked.split_at(m.components * m.samples);
+        for (matrix, y) in [(real, &mut self.y_real), (imag, &mut self.y_imag)] {
             if matrix.is_empty() {
                 continue;
             }

@@ -1,4 +1,4 @@
-//! Repeated sampled SR-CG products with one cached operand (#1218).
+//! Repeated sampled SR-CG products with one borrowed operand (#1218).
 use mvmc_core::sr::tenferro::{CgSamples, TenferroSr};
 use std::{hint::black_box, time::Instant};
 
@@ -9,11 +9,9 @@ fn main() {
         let x = &values[..components];
         for complex in [false, true] {
             let op = CgSamples {
-                real: &values[..n],
-                imag: if complex { &values[n..] } else { &[] },
+                stacked: if complex { &values } else { &values[..n] },
                 components,
                 samples,
-                version: 1,
             };
             let mut z = vec![0.; components];
             let mut sr = TenferroSr::new();
@@ -32,7 +30,7 @@ fn main() {
                 }
                 *time = start.elapsed().as_nanos() / repetitions;
             }
-            assert_eq!(sr.stats().cg_uploads, 1);
+            assert_eq!(sr.stats().cg_projection_allocations, 1);
             times.sort_unstable();
             println!(
                 "{components}x{samples} complex={complex} median {} ns",

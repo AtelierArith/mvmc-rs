@@ -20,15 +20,7 @@ struct Reference {
 
 impl CgObserver for Reference {
     fn prepared(&self, slots: &[usize], op: &SampledSrOperator, gradient: &[f64]) {
-        let mut copy = SampledSrOperator::new(
-            slots.len(),
-            op.real_samples.len() / slots.len(),
-            !op.imag_samples.is_empty(),
-        );
-        copy.mean.clone_from(&op.mean);
-        copy.diagonal.clone_from(&op.diagonal);
-        copy.real_samples.clone_from(&op.real_samples);
-        copy.imag_samples.clone_from(&op.imag_samples);
+        let copy = op.clone();
         self.prepared
             .replace(Some((slots.to_vec(), copy, gradient.to_vec())));
     }
@@ -130,7 +122,7 @@ pub(super) fn compare(name: &str, model: &Model, g: &Solve, samples: usize) {
         );
     } else {
         slots.iter_mut().for_each(|p| *p *= 2);
-        assert!(op.imag_samples.is_empty());
+        assert!(op.imag_samples().is_empty());
         assert!(g.derivatives[samples * np..]
             .iter()
             .all(|v| v.abs() <= f64::MIN_POSITIVE));
@@ -178,8 +170,8 @@ pub(super) fn compare(name: &str, model: &Model, g: &Solve, samples: usize) {
                 g.derivatives[(samples + s) * np + p],
             );
             let expected = C::new(
-                op.real_samples[k],
-                if complex { op.imag_samples[k] } else { 0. },
+                op.real_samples()[k],
+                if complex { op.imag_samples()[k] } else { 0. },
             );
             assert!(
                 (v - expected).norm() <= eps * expected.norm(),
