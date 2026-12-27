@@ -7,15 +7,17 @@ use std::{hint::black_box, time::Instant};
 fn problem(n: usize, samples: usize, complex: bool) -> (SampledSrOperator, Vec<f64>) {
     let mut rng = Sfmt19937Rng::new(1402);
     let mut op = SampledSrOperator::new(n, samples, complex);
-    for (index, value) in op.real_samples.iter_mut().enumerate() {
-        *value = 2.0 * rng.genrand_real2() - 1.0;
+    for index in 0..op.real_samples().len() {
+        let value = 2.0 * rng.genrand_real2() - 1.0;
+        op.real_samples_mut()[index] = value;
         let i = index % n;
-        op.mean[i] += *value;
-        op.diagonal[i] += *value * *value;
+        op.mean[i] += value;
+        op.diagonal[i] += value * value;
     }
-    for (index, value) in op.imag_samples.iter_mut().enumerate() {
-        *value = 2.0 * rng.genrand_real2() - 1.0;
-        op.diagonal[index % n] += *value * *value;
+    for index in 0..op.imag_samples().len() {
+        let value = 2.0 * rng.genrand_real2() - 1.0;
+        op.imag_samples_mut()[index] = value;
+        op.diagonal[index % n] += value * value;
     }
     for (mean, diagonal) in op.mean.iter_mut().zip(&mut op.diagonal) {
         *mean /= samples as f64;

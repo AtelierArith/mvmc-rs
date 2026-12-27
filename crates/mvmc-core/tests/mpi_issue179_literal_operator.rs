@@ -42,13 +42,13 @@ fn issue179_literal_two_rank_cg_products() {
     for complex in [false, true] {
         let mut operator = SampledSrOperator::new(2, 2, complex);
         // Column-major: Julia matrices [1 2; 3 4] and [5 6; 7 8].
-        operator.real_samples.copy_from_slice(if rank == 0 {
+        operator.real_samples_mut().copy_from_slice(if rank == 0 {
             &[1.0, 3.0, 2.0, 4.0]
         } else {
             &[5.0, 7.0, 6.0, 8.0]
         });
         if complex {
-            operator.imag_samples.copy_from_slice(if rank == 0 {
+            operator.imag_samples_mut().copy_from_slice(if rank == 0 {
                 &[0.5, 1.5, -1.0, 0.25]
             } else {
                 &[-0.5, 0.75, 1.25, -1.5]

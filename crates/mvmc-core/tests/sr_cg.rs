@@ -207,7 +207,7 @@ fn dot_preserves_source_sequential_accumulation() {
 #[test]
 fn real_operator_applies_sampled_product_before_global_correction() {
     let mut op = SampledSrOperator::new(2, 2, false);
-    op.real_samples.copy_from_slice(&[1.0, 3.0, 2.0, 4.0]);
+    op.real_samples_mut().copy_from_slice(&[1.0, 3.0, 2.0, 4.0]);
     op.mean.copy_from_slice(&[0.25, -0.5]);
     op.diagonal.copy_from_slice(&[2.0, 3.0]);
     let x = [0.5, -1.0];
@@ -222,8 +222,9 @@ fn real_operator_applies_sampled_product_before_global_correction() {
 #[test]
 fn complex_operator_adds_imaginary_sample_gram() {
     let mut op = SampledSrOperator::new(2, 2, true);
-    op.real_samples.copy_from_slice(&[1.0, 3.0, 2.0, 4.0]);
-    op.imag_samples.copy_from_slice(&[2.0, -1.0, 0.0, 3.0]);
+    op.real_samples_mut().copy_from_slice(&[1.0, 3.0, 2.0, 4.0]);
+    op.imag_samples_mut()
+        .copy_from_slice(&[2.0, -1.0, 0.0, 3.0]);
     op.mean.copy_from_slice(&[0.25, -0.5]);
     op.diagonal.copy_from_slice(&[2.0, 3.0]);
     let mut z = [0.0; 2];
@@ -238,7 +239,7 @@ fn complex_operator_adds_imaginary_sample_gram() {
 fn standard_cg_solves_sampled_spd_matrix() {
     let mut op = SampledSrOperator::new(2, 2, false);
     // Sample Gram [[4,2],[2,2]], no means or regularization.
-    op.real_samples.copy_from_slice(&[2.0, 1.0, 0.0, 1.0]);
+    op.real_samples_mut().copy_from_slice(&[2.0, 1.0, 0.0, 1.0]);
     let result = op.solve(&[6.0, 4.0], 1.0, 0.0, 1e-14, 10);
     assert_eq!(result.iterations, 2);
     assert!((result.solution[0] - 1.0).abs() < 1e-14);
@@ -267,7 +268,8 @@ fn cg_reports_c_1_4_0_breakdown_and_non_convergence_status() {
     assert_eq!(no_iterations.solution, [0.0, 0.0]);
     // An SPD system that needs two iterations does not converge in one.
     let mut spd = SampledSrOperator::new(2, 2, false);
-    spd.real_samples.copy_from_slice(&[2.0, 1.0, 0.0, 1.0]);
+    spd.real_samples_mut()
+        .copy_from_slice(&[2.0, 1.0, 0.0, 1.0]);
     let limited = spd.solve(&[6.0, 4.0], 1.0, 0.0, 1e-14, 1);
     assert_eq!((limited.status, limited.iterations), (-2, 1));
     // The same rules apply to the DiagScale variant.
@@ -281,7 +283,7 @@ fn cg_rejects_tiny_search_products_like_c_1_4_0() {
     // d.S.d = 1e-64 is below C 1.4.0's 1e-20 guard (stcopt_cg_impl.c:540), so
     // the solve stops with status -(0+1) and x = 0; 1.3.0 divided by it.
     let mut op = SampledSrOperator::new(1, 1, false);
-    op.real_samples[0] = 1e-16;
+    op.real_samples_mut()[0] = 1e-16;
     let result = op.solve(&[1e-16], 1.0, 0.0, 1e-30, 1);
     assert_eq!((result.status, result.iterations), (-1, 0));
     assert_eq!(result.solution, [0.0]);
@@ -347,15 +349,17 @@ fn cg_fixed_input_matches_c_through_residual_refresh() {
         let mut op = SampledSrOperator::new(n, samples, complex);
         op.mean = parse(lines.next().unwrap());
         op.diagonal = parse(lines.next().unwrap());
-        op.real_samples = parse(lines.next().unwrap());
-        op.imag_samples = parse(lines.next().unwrap());
+        op.real_samples_mut()
+            .copy_from_slice(&parse(lines.next().unwrap()));
+        op.imag_samples_mut()
+            .copy_from_slice(&parse(lines.next().unwrap()));
         let g = parse(lines.next().unwrap());
         assert_eq!(op.mean.len(), n, "{name}: mean width");
         assert_eq!(op.diagonal.len(), n, "{name}: diagonal width");
         assert_eq!(g.len(), n, "{name}: gradient width");
-        assert_eq!(op.real_samples.len(), n * samples, "{name}: real samples");
+        assert_eq!(op.real_samples().len(), n * samples, "{name}: real samples");
         assert_eq!(
-            op.imag_samples.len(),
+            op.imag_samples().len(),
             if complex { n * samples } else { 0 },
             "{name}: imaginary samples"
         );
@@ -384,9 +388,9 @@ fn cg_fixed_input_matches_c_through_residual_refresh() {
                     .map(|sample| {
                         let r = sample * n + row;
                         let c = sample * n + column;
-                        op.real_samples[r] * op.real_samples[c]
+                        op.real_samples()[r] * op.real_samples()[c]
                             + if complex {
-                                op.imag_samples[r] * op.imag_samples[c]
+                                op.imag_samples()[r] * op.imag_samples()[c]
                             } else {
                                 0.0
                             }
@@ -442,7 +446,7 @@ fn cg_fixed_input_matches_c_through_residual_refresh() {
                     name.replace(' ', "_")
                 ));
                 let mut text = format!("n={n} samples={samples} complex={complex} limit={limit} shift=1e-5 tolerance=0 inv_weight={:?}\nmean={:?}\ndiagonal={:?}\nreal_samples={:?}\nimag_samples={:?}\ngradient={g:?}\nexpected_solution={expected:?}\nexpected_residual={expected_residual:?}\nexpected_direction={expected_direction:?}\ncovariance={covariance:?}\n",
-                    1.0 / samples as f64, op.mean, op.diagonal, op.real_samples, op.imag_samples);
+                    1.0 / samples as f64, op.mean, op.diagonal, op.real_samples(), op.imag_samples());
                 text.push_str(&diagnostic.0.borrow());
                 std::fs::write(&path, text).unwrap();
                 eprintln!("ACTUAL fixed CG diagnostic: {}", path.display());

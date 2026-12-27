@@ -61,8 +61,8 @@ impl mvmc_core::sr::cg::CgObserver for CgRecording {
                 ("mean".into(), op.mean.clone()),
                 ("diagonal".into(), op.diagonal.clone()),
                 ("gradient".into(), g.to_vec()),
-                ("real-samples".into(), op.real_samples.clone()),
-                ("imag-samples".into(), op.imag_samples.clone()),
+                ("real-samples".into(), op.real_samples().to_vec()),
+                ("imag-samples".into(), op.imag_samples().to_vec()),
             ],
         );
     }

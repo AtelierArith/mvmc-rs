@@ -89,8 +89,8 @@ fn concurrent_solves_keep_vectors_and_sampled_products_independent() {
                     // DiagScale is exact in one step. The tail stays at zero.
                     let mut op = SampledSrOperator::new(n, 2, false);
                     let square = scale * scale;
-                    op.real_samples[0] = scale;
-                    op.real_samples[n + 1] = 2. * scale;
+                    op.real_samples_mut()[0] = scale;
+                    op.real_samples_mut()[n + 1] = 2. * scale;
                     op.diagonal[..2].copy_from_slice(&[square, 4. * square]);
                     let mut gradient = vec![0.; n];
                     gradient[..2].copy_from_slice(&[5., -10.]);

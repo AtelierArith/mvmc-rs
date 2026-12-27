@@ -660,7 +660,7 @@ fn assert_solve(name: &str, model: &Model, g: &Solve) -> Outcome {
         for (si, &p) in mapping.iter().enumerate() {
             for s in 0..w {
                 let t = if reverse { w - 1 - s } else { s };
-                operator.real_samples[t * n + si] = o(s, p);
+                operator.real_samples_mut()[t * n + si] = o(s, p);
             }
         }
         let trace = Rc::new(Trace::default());

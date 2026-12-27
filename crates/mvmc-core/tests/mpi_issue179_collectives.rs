@@ -23,7 +23,7 @@ fn rank_local_cg_error_keeps_the_global_communicator_usable() {
         for variant in [CgVariant::Plain, CgVariant::DiagScale] {
             let mut op = SampledSrOperator::new(128, usize::from(owner), false);
             if owner {
-                op.real_samples[0] = 1.;
+                op.real_samples_mut()[0] = 1.;
             }
             op.diagonal.fill(1.);
             let mut rhs = [0.; 128];

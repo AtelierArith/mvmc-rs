@@ -240,23 +240,22 @@ fn cg_case(complex: bool) {
         Vec::new()
     };
     let x = random(n, 14);
-    let samples_view = |version| CgSamples {
-        real: &real,
-        imag: &imag,
+    let stacked = [real.as_slice(), imag.as_slice()].concat();
+    let samples_view = CgSamples {
+        stacked: &stacked,
         components: n,
         samples,
-        version,
     };
     let mut backend = tenferro();
     let mut expected = vec![0.0; n];
     let mut actual = vec![f64::NAN; n];
     // Reverse the search vector between iterations. Both products must
-    // overwrite stale scratch, even with the same cached sample columns.
+    // overwrite stale scratch, even with the same sample columns.
     let reversed: Vec<_> = x.iter().rev().copied().collect();
     for input in [&x, &reversed, &x, &reversed, &x] {
-        COrderSr::default().cg_local_product(&samples_view(1), input, &mut expected);
+        COrderSr::default().cg_local_product(&samples_view, input, &mut expected);
         backend
-            .cg_local_product(&samples_view(1), input, &mut actual)
+            .cg_local_product(&samples_view, input, &mut actual)
             .unwrap();
         // z_i = sum_s O_is (sum_j O_js x_j): inner length n, outer length samples (x2 when complex).
         let blocks: Vec<&[f64]> = if complex {
@@ -286,17 +285,26 @@ fn cg_case(complex: bool) {
             );
         }
     }
-    // The same version uploads once, a new version uploads again.
     assert_eq!(backend.stats().cg_products, 5);
-    assert_eq!(backend.stats().cg_uploads, 1);
+    assert_eq!(backend.stats().cg_projection_allocations, 1);
+    // Same shape, different data. Projection scratch survives without stale samples.
+    let zeros = vec![0.; stacked.len()];
     backend
-        .cg_local_product(&samples_view(2), &x, &mut actual)
+        .cg_local_product(
+            &CgSamples {
+                stacked: &zeros,
+                ..samples_view
+            },
+            &x,
+            &mut actual,
+        )
         .unwrap();
-    assert_eq!(backend.stats().cg_uploads, 2);
+    assert!(actual.iter().all(|v| v.abs() <= f64::EPSILON));
+    assert_eq!(backend.stats().cg_projection_allocations, 1);
 }
 
 #[test]
-fn cg_product_matches_c_order_and_caches_constant_operand() {
+fn cg_product_matches_c_order_and_borrows_updated_operand() {
     cg_case(false);
     cg_case(true);
 }
@@ -386,7 +394,7 @@ impl CgObserver for Grab {
             *self.0.borrow_mut() = Some((
                 op.mean.clone(),
                 op.diagonal.clone(),
-                op.real_samples.clone(),
+                op.real_samples().to_vec(),
                 g.to_vec(),
             ));
         }
@@ -413,10 +421,9 @@ fn cg_difference_is_within_the_conditioning_spread() {
         op.mean = mean.clone();
         op.diagonal = diag.clone();
         let mut state = seed;
-        op.real_samples = real
-            .iter()
-            .map(|v| v * (1.0 + noise * lcg(&mut state)))
-            .collect();
+        for (dst, v) in op.real_samples_mut().iter_mut().zip(&real) {
+            *dst = v * (1.0 + noise * lcg(&mut state));
+        }
         if production {
             op.solve(&grad, 1.0 / 60.0, 0.02, 1e-10, n).solution
         } else {
