@@ -1,0 +1,161 @@
+diff --git a/crates/mvmc-core/src/sr/tenferro.rs b/crates/mvmc-core/src/sr/tenferro.rs
+index cd621890..fe88b119 100644
+--- a/crates/mvmc-core/src/sr/tenferro.rs
++++ b/crates/mvmc-core/src/sr/tenferro.rs
+@@ -511,10 +511,24 @@ impl TenferroSr {
+         if n == 0 {
+             return Ok(());
+         }
++        self.audit_solve(s, rhs, n, false)
++    }
++    fn audit_solve(
++        &mut self,
++        s: &mut [f64],
++        rhs: &mut [f64],
++        n: usize,
++        transpose: bool,
++    ) -> Result<(), ()> {
+         // tenferro reads the lower triangle for either output factor.
+         // Mirror in place to keep its Cholesky input contiguous (#1429).
+-        mirror_upper(s, n);
+-        let a = TypedTensorView::from_col_major(&[n, n], &s[..n * n]).map_err(|_| ())?;
++        let a = if transpose {
++            TypedTensorView::from_slice([n, n], [n as isize, 1], 0, &s[..n * n])
++        } else {
++            mirror_upper(s, n);
++            TypedTensorView::from_col_major(&[n, n], &s[..n * n])
++        }
++        .map_err(|_| ())?;
+         let solved = self.engine.exec(|engine| {
+             let b = TypedTensorView::from_col_major(&[n, 1], &rhs[..n])?;
+             // S = L L^T with lower L; solve L y = b, then L^T x = y.
+@@ -598,3 +612,36 @@ impl TenferroSr {
+         })
+     }
+ }
++
++#[test]
++fn audit_solve_1565() {
++    let mut sr = TenferroSr::new();
++    for n in [32usize, 128, 256, 512] {
++        let mut src = vec![f64::NAN; n * n];
++        for j in 0..n {
++            for i in 0..=j {
++                src[i + n * j] = if i == j { 2. } else { 0.5 / n as f64 };
++            }
++        }
++        let mut times = [vec![], vec![]];
++        for rep in 0..16 {
++            for k in [rep % 2, 1 - rep % 2] {
++                let mut a = src.clone();
++                let mut b = vec![1.; n];
++                let start = std::time::Instant::now();
++                sr.audit_solve(&mut a, &mut b, n, k == 1).unwrap();
++                if rep > 0 {
++                    times[k].push(start.elapsed().as_nanos());
++                }
++                let expected = 1. / (2. + 0.5 * (n - 1) as f64 / n as f64);
++                assert!(b
++                    .iter()
++                    .all(|v| (v - expected).abs() <= 8. * n as f64 * f64::EPSILON));
++            }
++        }
++        for t in &mut times {
++            t.sort_unstable();
++        }
++        eprintln!("CHOL {n} {} {}", times[0][7], times[1][7]);
++    }
++}
+diff --git a/crates/mvmc-gpu/src/tenferro_native.rs b/crates/mvmc-gpu/src/tenferro_native.rs
+index 50a232a2..affa5726 100644
+--- a/crates/mvmc-gpu/src/tenferro_native.rs
++++ b/crates/mvmc-gpu/src/tenferro_native.rs
+@@ -742,6 +742,11 @@ impl<'a, T: PfScalar> Ops<'a, T> {
+         if n >= gather_from {
+             return self.gather_permutation(&w, &idx);
+         }
++        self.dense_permutation(&w, &idx)
++    }
++
++    fn dense_permutation(&mut self, w: &Tensor, idx: &Tensor) -> R<Tensor> {
++        let n = self.n;
+         // Q[i, c, P] = (i == idx[c, P]).
+         let i3 = self.rs(Self::iota(n)?, &[n, 1, 1])?;
+         let hit = self.cmp(&i3, &idx, CompareDir::Eq)?;
+@@ -957,6 +962,76 @@ mod tests {
+         check::<Complex64>();
+     }
+
++    #[test]
++    fn audit_permutations_1565() {
++        fn check<T: crate::testkit::TestScalar>(n: usize, p: usize) {
++            let mut engine = CpuEngine::serial();
++            let mut ops = Ops::<T> {
++                sess: &mut engine,
++                ops: 0,
++                n,
++                p,
++                _marker: PhantomData,
++            };
++            let data: Vec<_> = (0..n * n * p)
++                .map(|i| T::from_parts(i as f64, -(i as f64)))
++                .collect();
++            let order: Vec<_> = (0..n * p).map(|i| (i % n + 3 + i / n) % n).collect();
++            let indices = order.iter().map(|&i| i as f64).collect();
++            let idx = Tensor::from_vec_col_major([n, p], indices).unwrap();
++            let w = Tensor::from_vec_col_major([n, n, p], data.clone()).unwrap();
++            let mut times = [vec![], vec![], vec![]];
++            for rep in 0..10 {
++                for j in 0..3 {
++                    let k = (j + rep) % 3;
++                    let now = std::time::Instant::now();
++                    let result = match k {
++                        0 => ops.dense_permutation(&w, &idx).unwrap(),
++                        1 => ops.gather_permutation(&w, &idx).unwrap(),
++                        _ => {
++                            let mut out = Vec::with_capacity(data.len());
++                            for (src, perm) in data.chunks_exact(n * n).zip(order.chunks_exact(n)) {
++                                for &col in perm {
++                                    for &row in perm {
++                                        out.push(src[row + col * n]);
++                                    }
++                                }
++                            }
++                            Tensor::from_vec_col_major([n, n, p], out).unwrap()
++                        }
++                    };
++                    let elapsed = now.elapsed().as_nanos();
++                    if rep > 0 {
++                        times[k].push(elapsed);
++                    }
++                    for (i, &v) in result.as_slice::<T>().unwrap().iter().enumerate() {
++                        let batch = i / (n * n);
++                        let off = batch * n;
++                        let expected =
++                            data[order[off + i % n] + n * (order[off + i / n % n] + off)];
++                        assert!(
++                            (v - expected).modulus() <= f64::EPSILON * expected.modulus().max(1.)
++                        );
++                    }
++                }
++            }
++            for t in &mut times {
++                t.sort_unstable();
++            }
++            eprintln!(
++                "PERM complex={} {n} {p} {} {} {}",
++                T::IS_COMPLEX,
++                times[0][4],
++                times[1][4],
++                times[2][4]
++            );
++        }
++        for (n, p) in [(32, 8), (128, 2), (256, 2), (512, 2)] {
++            check::<f64>(n, p);
++            check::<Complex64>(n, p);
++        }
++    }
++
+     #[test]
+     fn large_inverse_permutations_gather_within_each_plane() {
+         fn check<T: PfScalar>(n: usize) {
