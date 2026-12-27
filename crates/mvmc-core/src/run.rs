@@ -1276,7 +1276,7 @@ impl SamplerDrift {
 /// C's INFO for a failed measurement refactor (`CalculateMAll_real`): the zero pivot row,
 /// `qp + 1` for a non-finite Pfaffian (C `M_DSKPFA` leaves INFO 0 and the caller reports
 /// the plane), 2 for Rust's all-zero check (upstream `return 2`), -1 otherwise.
-fn calc_m_all_c_info(error: &crate::pfaffian::CalcMAllError) -> i32 {
+pub(crate) fn calc_m_all_c_info(error: &crate::pfaffian::CalcMAllError) -> i32 {
     use crate::pfaffian::CalcMAllError;
     match *error {
         CalcMAllError::ZeroPivot { info, .. } => i32::try_from(info).unwrap_or(i32::MAX),
@@ -2732,11 +2732,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
     let skip_zero_placeholder = n_elec != 1 && data.backflow.is_none();
     let measure_rbm = !use_fsz && data.has_rbm_terms();
     let mut calculate_samples = || {
-        // C INFO of a failed measurement refactor, per slot of the chunk (-1 when the batched
-        // stage reports the failure).
-        let mut factor_info = vec![-1_i32; batch_size];
         for chunk in samples.chunks(batch_size) {
-            factor_info.fill(-1);
             if pfaffian_batched {
                 // ---- stage A: one batched call per chunk ---------------------------------------
                 let mut active = Vec::with_capacity(chunk.len());
@@ -2861,8 +2857,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                         all_complex,
                     );
                     if let Some(error) = &info {
-                        factor_info[slot] = calc_m_all_c_info(error);
-                        batch.status[slot] = SlotStatus::Failed;
+                        batch.status[slot] = SlotStatus::Failed(*error);
                         continue;
                     }
                     batch.status[slot] = SlotStatus::Ready;
@@ -2878,8 +2873,8 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                 }
                 if batch.status[slot] != SlotStatus::Ready {
                     // develop vmccal.c:428-432: a failed refactor skips the sample.
-                    if batch.status[slot] == SlotStatus::Failed {
-                        repair.measure_factor_failure(sample, factor_info[slot]);
+                    if let SlotStatus::Failed(error) = batch.status[slot] {
+                        repair.measure_factor_failure(sample, calc_m_all_c_info(&error));
                     }
                     continue;
                 }

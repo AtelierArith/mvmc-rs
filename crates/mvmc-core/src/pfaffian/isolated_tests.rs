@@ -237,7 +237,7 @@ fn bounded_ratio_distinguishes_a_zero_pivot_from_inverse_overflow() {
             expected_pf(upper[5] * d, 1)
         };
         let [a, b, c, d, e, f] = upper;
-        check_link(4, 0, false, upper, 1., expected.clone());
+        check_link(4, 0, false, upper, 1., expected);
         check_link(4, 0, false, [f, e, c, d, b, a], 1., expected);
     }
 }

@@ -211,7 +211,10 @@ fn check_stage_a() {
         vec![
             SlotStatus::Ready,
             SlotStatus::Skipped,
-            SlotStatus::Failed,
+            SlotStatus::Failed(mvmc_core::pfaffian::CalcMAllError::SiteOutOfRange {
+                qp: 0,
+                site: -1
+            }),
             SlotStatus::Ready
         ]
     );
