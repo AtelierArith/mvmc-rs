@@ -604,6 +604,21 @@ fn loaded_signed_cancellation_reaches_state_and_explicit_override_remains_distin
 }
 
 #[test]
+fn gc_rejects_real_override_before_allocating_sr_buffers() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/gc_811/s1/namelist_opt.def");
+    let mut data = parse_expert_mode_files(path).unwrap();
+    crate::validation::validate_para_opt(&data).unwrap();
+    data.complex_flags = vec![0];
+    let error = crate::validation::validate_para_opt(&data).unwrap_err();
+    assert!(
+        error.contains("NGrandCanonical=1 requires complex"),
+        "{error}"
+    );
+    assert!(state_from_data(&data).is_err());
+}
+
+#[test]
 fn stale_loaded_declaration_is_an_error_in_validation_and_state_construction() {
     let mut data = data();
     data.native_complex_headers.insert("DH2".to_string(), 0);
