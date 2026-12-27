@@ -2,9 +2,14 @@
 
 Linux x86_64, Rust 1.101.0 release, tenferro 0.17, RTX 3060, driver
 580.196.07, NVRTC 12.8, cuBLAS 12.8.4, cuSOLVER 11.7.3. No Julia
-process. Compare 4eaf7dbd (before the CPU layout series) to the shared
-schedule. This includes parsing, initial sampling, three optimization
-steps and result retrieval. The worker excludes writing the receipt.
+process. The measured baseline was `4eaf7dbd53b664afec37a82d956e4b42306a769a`
+(PR #1570, before the CPU layout series). To reproduce it from main's
+history, use `62be3e0fabcd8290ed7862f1b0924ca25da6d2bc` (PR #1557).
+The revisions differ only in xtask and `benchmark/tenferro_measure_direct/`.
+The CUDA worker, its dependencies and the Hubbard input are identical.
+
+Timing includes parsing, initial sampling, three optimization steps and
+result retrieval. The worker excludes writing the receipt.
 Each revision used a fresh process with one cold and three warm calls.
 
 ```sh
