@@ -5,9 +5,9 @@ edition = "2021"
 publish = false
 
 [dependencies]
-tenferro-tensor = { version = "=0.13.0", default-features = false }
-tenferro-cpu = { version = "=0.13.0", default-features = false, features = ["dtype-f64"] }
-tenferro-runtime = { version = "=0.13.0", default-features = false }
+tenferro-tensor = { version = "=0.17.0", default-features = false }
+tenferro-cpu = { version = "=0.17.0", default-features = false, features = ["dtype-f64"] }
+tenferro-runtime = { version = "=0.17.0", default-features = false }
 
 [profile.release]
 opt-level = 3
