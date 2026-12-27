@@ -141,17 +141,23 @@ fn sampled_runner_allocates_two_moment_columns_including_worker_scratch() {
             let sr = state_from_data(&data).unwrap().sr_opt;
             let local = SrAccumulator::zeros_like(&sr);
             // Direct OO keeps two spare columns. CG only needs the two
-            // moment columns even for the complex scratch of a real run.
+            // moment columns. The derivative scratch is always complex.
             for b in [&sr, &local.buffers] {
                 let d = 128;
                 assert_eq!(b.sr_opt_size, d);
                 assert_eq!(
                     b.sr_opt_oo.len(),
-                    if sampled { 4 * d } else { 2 * d * (2 * d + 2) }
+                    if !complex {
+                        0
+                    } else if sampled {
+                        4 * d
+                    } else {
+                        2 * d * (2 * d + 2)
+                    }
                 );
-                assert_eq!(b.sr_opt_ho.len(), 2 * d);
+                assert_eq!(b.sr_opt_ho.len(), if complex { 2 * d } else { 0 });
                 assert_eq!(b.sr_opt_o.len(), 2 * d);
-                assert_eq!(b.sr_opt_o_store.len(), 6 * d);
+                assert_eq!(b.sr_opt_o_store.len(), if complex { 6 * d } else { 0 });
                 let width = if complex { 0 } else { d };
                 assert_eq!(
                     b.sr_opt_oo_real.len(),
@@ -603,6 +609,21 @@ fn loaded_signed_cancellation_reaches_state_and_explicit_override_remains_distin
         .sr_opt
         .sr_opt_oo_real
         .is_empty());
+}
+
+#[test]
+fn gc_rejects_real_override_before_allocating_sr_buffers() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/gc_811/s1/namelist_opt.def");
+    let mut data = parse_expert_mode_files(path).unwrap();
+    crate::validation::validate_para_opt(&data).unwrap();
+    data.complex_flags = vec![0];
+    let error = crate::validation::validate_para_opt(&data).unwrap_err();
+    assert!(
+        error.contains("NGrandCanonical=1 requires complex"),
+        "{error}"
+    );
+    assert!(state_from_data(&data).is_err());
 }
 
 #[test]

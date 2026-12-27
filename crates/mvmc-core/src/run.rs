@@ -2393,7 +2393,12 @@ pub fn get_all_complex_flag(data: &ExpertModeData) -> Result<bool, String> {
     let declared = mvmc_expert_parsers::utils::parameter_init::all_complex_flag(data)
         .map_err(str::to_string)?;
     if !data.complex_flags.is_empty() {
-        return Ok(data.complex_flags.iter().any(|&flag| flag != 0));
+        let complex = data.complex_flags.iter().any(|&flag| flag != 0);
+        // GC accumulates complex moments even when the caller supplies mode flags.
+        if data.modpara.grand_canonical && !complex {
+            return Err("NGrandCanonical=1 requires complex variational parameters".into());
+        }
+        return Ok(complex);
     }
     Ok(declared)
 }

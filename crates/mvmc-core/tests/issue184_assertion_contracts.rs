@@ -419,10 +419,10 @@ fn original_type_sr_buffers_use_size_three_and_seven_samples() {
     for complex in [true, false] {
         let sr = mvmc_core::SROptData::zeros(3, 7, complex);
         assert_eq!(sr.sr_opt_size, 3);
-        assert_eq!(sr.sr_opt_oo.len(), 48);
-        assert_eq!(sr.sr_opt_ho.len(), 6);
+        assert_eq!(sr.sr_opt_oo.len(), if complex { 48 } else { 0 });
+        assert_eq!(sr.sr_opt_ho.len(), if complex { 6 } else { 0 });
         assert_eq!(sr.sr_opt_o.len(), 6);
-        assert_eq!(sr.sr_opt_o_store.len(), 42);
+        assert_eq!(sr.sr_opt_o_store.len(), if complex { 42 } else { 0 });
         let expected = if complex {
             [0, 0, 0, 0]
         } else {

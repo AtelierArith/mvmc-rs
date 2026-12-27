@@ -424,16 +424,14 @@ impl SrStorage {
 
 /// Stochastic-reconfiguration optimisation buffers (`SROptData`).
 ///
-/// `sr_opt_size = 1 + n_para` (matches upstream). The complex blocks
-/// are always allocated -- in real mode they serve as working buffers
-/// (mirroring the Julia comment "Complex arrays are used as working
-/// buffers even in real mode").
+/// `sr_opt_size = 1 + n_para` (matches upstream). Both modes need complex
+/// derivative scratch. Only the active mode owns moments and saved samples.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SROptData {
     /// `1 + n_para`.
     pub sr_opt_size: usize,
 
-    // Complex SR buffers (always allocated; serve as scratch in real mode).
+    // Complex moments and store are empty in real mode.
     /// Direct `<O† O>` matrix with two spare columns, or two sampled columns
     /// (mean and second moment). Each column has length `2 * sr_opt_size`.
     pub sr_opt_oo: Vec<Complex64>,
@@ -466,7 +464,7 @@ impl SROptData {
     pub(crate) fn ensure_direct_moments(&mut self) {
         let d = self.sr_opt_size;
         let complex_len = SrStorage::Direct.oo_len(2 * d);
-        if self.sr_opt_oo.len() < complex_len {
+        if !self.sr_opt_oo.is_empty() && self.sr_opt_oo.len() < complex_len {
             self.sr_opt_oo.resize(complex_len, Complex64::ZERO);
         }
         let real_len = SrStorage::Direct.oo_len(d);
@@ -481,30 +479,18 @@ impl SROptData {
         all_complex: bool,
         storage: SrStorage,
     ) -> Self {
-        let cplx_vec_len = 2 * sr_opt_size;
-        let cplx_store_len = cplx_vec_len * n_vmc_sample;
-
-        let (oo_real, ho_real, o_real, o_store_real) = if all_complex {
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
-        } else {
-            (
-                vec![0.0; storage.oo_len(sr_opt_size)],
-                vec![0.0; sr_opt_size],
-                vec![0.0; sr_opt_size],
-                vec![0.0; sr_opt_size * n_vmc_sample],
-            )
-        };
-
+        let complex = if all_complex { 2 * sr_opt_size } else { 0 };
+        let real = if all_complex { 0 } else { sr_opt_size };
         Self {
             sr_opt_size,
-            sr_opt_oo: vec![Complex64::new(0.0, 0.0); storage.oo_len(cplx_vec_len)],
-            sr_opt_ho: vec![Complex64::new(0.0, 0.0); cplx_vec_len],
-            sr_opt_o: vec![Complex64::new(0.0, 0.0); cplx_vec_len],
-            sr_opt_o_store: vec![Complex64::new(0.0, 0.0); cplx_store_len],
-            sr_opt_oo_real: oo_real,
-            sr_opt_ho_real: ho_real,
-            sr_opt_o_real: o_real,
-            sr_opt_o_store_real: o_store_real,
+            sr_opt_oo: vec![Complex64::ZERO; storage.oo_len(complex)],
+            sr_opt_ho: vec![Complex64::ZERO; complex],
+            sr_opt_o: vec![Complex64::ZERO; 2 * sr_opt_size],
+            sr_opt_o_store: vec![Complex64::ZERO; complex * n_vmc_sample],
+            sr_opt_oo_real: vec![0.; storage.oo_len(real)],
+            sr_opt_ho_real: vec![0.; real],
+            sr_opt_o_real: vec![0.; real],
+            sr_opt_o_store_real: vec![0.; real * n_vmc_sample],
         }
     }
 
@@ -1551,31 +1537,44 @@ mod tests {
     #[test]
     fn sr_store_sample_accessors_preserve_component_major_order() {
         let mut sro = SROptData::zeros(4, 3, false);
+        let mut complex = SROptData::zeros(4, 3, true);
         let sample = 2;
-        sro.sr_opt_o_store_slice_mut(sample)[1] = Complex64::new(1.5, -2.5);
+        complex.sr_opt_o_store_slice_mut(sample)[1] = Complex64::new(1.5, -2.5);
         sro.sr_opt_o_store_real_slice_mut(sample)[3] = 7.25;
 
-        assert_eq!(sro.sr_opt_o_store_slice(sample).len(), 2 * 4);
+        assert_eq!(complex.sr_opt_o_store_slice(sample).len(), 2 * 4);
         assert_eq!(sro.sr_opt_o_store_real_slice(sample).len(), 4);
         assert_eq!(
-            sro.sr_opt_o_store[2 * (2 * 4) + 1],
+            complex.sr_opt_o_store[2 * (2 * 4) + 1],
             Complex64::new(1.5, -2.5)
         );
         assert_eq!(sro.sr_opt_o_store_real[2 * 4 + 3], 7.25);
     }
 
     #[test]
-    fn sr_opt_real_mode_allocates_both_blocks() {
+    fn sr_opt_real_mode_keeps_only_complex_derivative_scratch() {
         let sro = SROptData::zeros(5, 7, false);
         assert_eq!(sro.sr_opt_size, 5);
-        assert_eq!(sro.sr_opt_oo.len(), 2 * 5 * (2 * 5 + 2));
-        assert_eq!(sro.sr_opt_ho.len(), 2 * 5);
+        assert_eq!(sro.sr_opt_oo.capacity(), 0);
+        assert_eq!(sro.sr_opt_ho.capacity(), 0);
         assert_eq!(sro.sr_opt_o.len(), 2 * 5);
-        assert_eq!(sro.sr_opt_o_store.len(), 2 * 5 * 7);
+        assert_eq!(sro.sr_opt_o_store.capacity(), 0);
         assert_eq!(sro.sr_opt_oo_real.len(), 5 * (5 + 2));
         assert_eq!(sro.sr_opt_ho_real.len(), 5);
         assert_eq!(sro.sr_opt_o_real.len(), 5);
         assert_eq!(sro.sr_opt_o_store_real.len(), 5 * 7);
+    }
+
+    #[test]
+    fn promoting_real_cg_moments_does_not_allocate_a_complex_matrix() {
+        let mut sr = SROptData::with_storage(1024, 512, false, SrStorage::Sampled);
+        assert_eq!(sr.sr_opt_oo_real.len(), 2048);
+        sr.ensure_direct_moments();
+        assert_eq!(sr.sr_opt_oo_real.len(), 1024 * 1026);
+        assert_eq!(sr.sr_opt_oo.capacity(), 0);
+        assert_eq!(sr.sr_opt_ho.capacity(), 0);
+        assert_eq!(sr.sr_opt_o_store.capacity(), 0);
+        assert_eq!(sr.sr_opt_o.len(), 2048);
     }
 
     #[test]

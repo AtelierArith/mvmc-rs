@@ -8,6 +8,17 @@ fn c(re: f64, im: f64) -> Complex64 {
     Complex64::new(re, im)
 }
 
+// These historical Julia literals exercise simultaneous merges of both
+// blocks. Production allocates one mode, so construct the mixed test shape here.
+fn mixed_fixture() -> SROptData {
+    let mut shape = SROptData::zeros(3, 3, false);
+    let complex = SROptData::zeros(3, 3, true);
+    shape.sr_opt_oo = complex.sr_opt_oo;
+    shape.sr_opt_ho = complex.sr_opt_ho;
+    shape.sr_opt_o_store = complex.sr_opt_o_store;
+    shape
+}
+
 fn locals(shape: &SROptData) -> [SrAccumulator; 2] {
     let mut a = SrAccumulator::zeros_like(shape);
     let mut b = SrAccumulator::zeros_like(shape);
@@ -29,7 +40,7 @@ fn locals(shape: &SROptData) -> [SrAccumulator; 2] {
 #[test]
 fn original_s181_twelve_literal_merge_and_clear_assertions() {
     // Julia SROptData(2,3,false): two parameters -> sr_opt_size=3.
-    let mut destination = SROptData::zeros(3, 3, false);
+    let mut destination = mixed_fixture();
     let mut local = locals(&destination);
     let before = [local[0].buffers.clone(), local[1].buffers.clone()];
     merge_sr_locals(&mut destination, &local).unwrap();
@@ -65,7 +76,7 @@ fn original_s181_twelve_literal_merge_and_clear_assertions() {
 
 #[test]
 fn locals_add_to_existing_destination_without_merging_sample_scratch() {
-    let mut destination = SROptData::zeros(3, 3, false);
+    let mut destination = mixed_fixture();
     destination.sr_opt_oo.fill(c(7., -2.));
     destination.sr_opt_ho.fill(c(7., -2.));
     destination.sr_opt_o.fill(c(11., 12.));
