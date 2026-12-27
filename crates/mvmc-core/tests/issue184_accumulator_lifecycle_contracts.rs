@@ -3,7 +3,7 @@
 //! Source SHA256 aa35b0d2eba231b97654fc12f586468513698da61924b21982e43bd3fd0b62b4.
 //! No local-merge, cached-identity, or Julia-only store-clear equivalence claimed.
 use mvmc_core::observables::{accumulate_two_body_gex_sample, clear_phys_quantity};
-use mvmc_core::state::{PhysicalQuantities, SROptData, VmcOptimizationState};
+use mvmc_core::state::{PhysicalQuantities, VmcOptimizationState};
 use num_complex::Complex64;
 
 fn c(re: f64, im: f64) -> Complex64 {
@@ -13,14 +13,15 @@ fn c(re: f64, im: f64) -> Complex64 {
 #[test]
 fn original_sr_operands_keep_sample_layout_and_reset_only_transient_buffers() {
     let mut state = VmcOptimizationState::zeros(2, 1, 1, 1, 1, 3, false, false);
-    state.sr_opt = SROptData::zeros(2, 3, false);
+    let mut complex = VmcOptimizationState::zeros(2, 1, 1, 1, 1, 3, true, false);
+    let cs = &mut complex.sr_opt;
     let sr = &mut state.sr_opt;
     assert_eq!(
         [
-            sr.sr_opt_oo.len(),
-            sr.sr_opt_ho.len(),
+            cs.sr_opt_oo.len(),
+            cs.sr_opt_ho.len(),
             sr.sr_opt_o.len(),
-            sr.sr_opt_o_store.len()
+            cs.sr_opt_o_store.len()
         ],
         [24, 4, 4, 12]
     );
@@ -33,14 +34,15 @@ fn original_sr_operands_keep_sample_layout_and_reset_only_transient_buffers() {
         ],
         [8, 2, 2, 6]
     );
-    sr.sr_opt_oo[..3].copy_from_slice(&[c(1., 1.), c(2., 0.), c(-1., 2.)]);
-    sr.sr_opt_ho[..2].copy_from_slice(&[c(2., 0.), c(1., -1.)]);
+    cs.sr_opt_oo[..3].copy_from_slice(&[c(1., 1.), c(2., 0.), c(-1., 2.)]);
+    cs.sr_opt_ho[..2].copy_from_slice(&[c(2., 0.), c(1., -1.)]);
+    cs.sr_opt_o.fill(c(9., -2.));
     sr.sr_opt_o.fill(c(9., -2.));
     sr.sr_opt_oo_real[..3].copy_from_slice(&[1., 2., 3.]);
     sr.sr_opt_ho_real.copy_from_slice(&[7., 8.]);
     sr.sr_opt_o_real.fill(9.);
-    sr.sr_opt_o_store_slice_mut(0)[..2].copy_from_slice(&[c(3., 0.), c(4., 0.)]);
-    sr.sr_opt_o_store_slice_mut(1)[..2].copy_from_slice(&[c(5., 0.), c(6., 0.)]);
+    cs.sr_opt_o_store_slice_mut(0)[..2].copy_from_slice(&[c(3., 0.), c(4., 0.)]);
+    cs.sr_opt_o_store_slice_mut(1)[..2].copy_from_slice(&[c(5., 0.), c(6., 0.)]);
     sr.sr_opt_o_store_real_slice_mut(0)
         .copy_from_slice(&[11., 12.]);
     sr.sr_opt_o_store_real_slice_mut(1)
@@ -59,12 +61,14 @@ fn original_sr_operands_keep_sample_layout_and_reset_only_transient_buffers() {
         c(0., 0.),
         c(0., 0.),
     ];
-    assert_eq!(sr.sr_opt_o_store, complex_store);
+    assert_eq!(cs.sr_opt_o_store, complex_store);
     assert_eq!(sr.sr_opt_o_store_real, [11., 12., 13., 14., 0., 0.]);
     clear_phys_quantity(&mut state);
+    clear_phys_quantity(&mut complex);
     for values in [
-        &state.sr_opt.sr_opt_oo,
-        &state.sr_opt.sr_opt_ho,
+        &complex.sr_opt.sr_opt_oo,
+        &complex.sr_opt.sr_opt_ho,
+        &complex.sr_opt.sr_opt_o,
         &state.sr_opt.sr_opt_o,
     ] {
         assert!(values.iter().all(|&value| value == c(0., 0.)));
@@ -77,7 +81,7 @@ fn original_sr_operands_keep_sample_layout_and_reset_only_transient_buffers() {
         assert!(values.iter().all(|&value| value == 0.));
     }
     // Rust's public reset preserves stored samples; Julia local store-clear is separate.
-    assert_eq!(state.sr_opt.sr_opt_o_store, complex_store);
+    assert_eq!(complex.sr_opt.sr_opt_o_store, complex_store);
     assert_eq!(
         state.sr_opt.sr_opt_o_store_real,
         [11., 12., 13., 14., 0., 0.]
@@ -107,7 +111,7 @@ fn original_aggregate_dimensions_reset_phys_and_preserve_workspace_in_both_modes
         let mut state = VmcOptimizationState::zeros(2, 1, 1, 2, 1, 2, complex, false);
         state.phys_quantities = Some(PhysicalQuantities::zeros(1, 1, 1));
         assert_eq!(state.sr_opt.sr_opt_size, 3);
-        assert_eq!(state.sr_opt.sr_opt_oo.len(), 48);
+        assert_eq!(state.sr_opt.sr_opt_oo.len(), if complex { 48 } else { 0 });
         assert_eq!(state.sr_opt.sr_opt_o.len(), 6);
         assert_eq!(state.workspace.proj_cnt_new.len(), 1);
         assert_eq!(state.workspace.pf_m_new_real.len(), 1);
@@ -160,8 +164,8 @@ fn original_aggregate_dimensions_reset_phys_and_preserve_workspace_in_both_modes
             [c(0., 0.); 5]
         );
         for (values, length) in [
-            (&state.sr_opt.sr_opt_oo, 48),
-            (&state.sr_opt.sr_opt_ho, 6),
+            (&state.sr_opt.sr_opt_oo, if complex { 48 } else { 0 }),
+            (&state.sr_opt.sr_opt_ho, if complex { 6 } else { 0 }),
             (&state.sr_opt.sr_opt_o, 6),
         ] {
             assert_eq!(values.len(), length);
