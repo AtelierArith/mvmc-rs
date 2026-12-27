@@ -113,7 +113,8 @@ fn sector_qp_reduction(
     w_t.dot_general(&inv_t, config, engine)
 }
 
-/// One inverse and Slater gather panel plus their accumulated products.
+/// CalH1 accumulates products directly into the ratio panel for multiple outputs.
+/// Only the single-output dot needs contiguous inverse and Slater operands.
 #[derive(Default)]
 struct TransferScratch {
     /// Inverse and Slater offsets for one electron, column-major [2, term].
@@ -224,7 +225,7 @@ impl TransferScratch {
 /// CPU engine.
 pub struct TenferroMeasurement {
     engine: SerialEngine,
-    /// Reuse the CalH1 operand and result panels across slots and samples (#753).
+    /// Reuse CalH1 scratch across slots and samples (#753, #1563).
     transfer: TransferScratch,
     /// Scratch of the C-order Slater derivative, for the samples outside the tensor class.
     slater_scratch: slater_derivative::SlaterDerivativeScratch,

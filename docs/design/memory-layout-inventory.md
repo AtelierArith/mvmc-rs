@@ -70,7 +70,7 @@ keeps the C order when selecting representative pairs and checking file records.
 | `crates/mvmc-core/src/slater_derivative.rs`, `tenferro_measurement.rs` | reads of an `inv_m` plane at `inv_plane[msj + msi * n_size]` | reads element `(msj, msi)` of the column-major plane, the C kernel's index; documented at the read site in `tenferro_measurement.rs` |
 | `crates/mvmc-core/src/sampling/projection.rs`, `gpu/mvmc-gpu-cuda/src/{interval.rs,opt/model.rs}`, `gpu/mvmc-gpu-cuda/device/src/{interval/projection,opt/moves}.rs` | Jastrow class maps | For sites `a < b`, the CPU reads `a + Nsite*b` in separate charge and spin tables. The packed GPU table keeps charge there and stores the optional spin class at `b + Nsite*a`. |
 | `crates/mvmc-core/src/measurement_batch.rs`, `batched_pfaffian.rs` | per-sample CPU slots `[n*n + 1, NQP]`; Pfaffian/inverse planes `[n, n, planes]` | column-major, batch trailing |
-| `crates/mvmc-core/src/tenferro_measurement.rs` | `TransferScratch` | For multiple outputs, two `[1, term, QP]` panels feed a tenferro `PreparedDot` that accumulates into `[term, QP]` in electron order. A `[2, term]` table holds inverse and Slater offsets shared by multiple QPs. A single output retains the original contiguous dot on `[n_size, 1, 1]`. |
+| `crates/mvmc-core/src/tenferro_measurement.rs` | `TransferScratch` | For multiple outputs, CalH1 gathers inverse and Slater entries and accumulates their products directly into `[term, QP]` in electron order. A `[2, term]` table holds offsets shared by multiple QPs. A single output uses a tenferro `PreparedDot` on contiguous `[n_size, 1, 1]` operands. |
 | `crates/mvmc-core/src/tenferro_measurement.rs` | Slater derivative | Weights `[4, sp, sector]` contract with a borrowed inverse view `[sp, n_size², sector]` to give `[4, n_size², sector]`. With `stride = n_size² + 1`, view strides `[stride, 1, sp * stride]` address the padded `[stride, NQP]` storage directly. |
 | `crates/mvmc-core/src/sr/{tenferro,cg,observer}.rs`, `sr.rs` | SR stores, Gram, S, Cholesky input | The feature index is contiguous within each sample. Gram, S and the captured Cholesky input use `row + leading_dimension * col`. |
 | `crates/mvmc-core/src/lanczos/second.rs` | 4×4 moment and basis transform, 3×3 overlap, Hamiltonian and H² | column-major through accumulation, reduction and the colmat generalized eigenproblem. The moment writer emits the C header's row order. |
@@ -149,8 +149,9 @@ The checks distinguish data movement from arithmetic, following
 - `stage_a_rebuilds_only_active_matrices_and_preserves_each_qp_pad`
   checks opaque pad bits in both active and skipped slots during a rebuild.
 - `transfer_panels_keep_qp_last_and_preserve_the_electron_reduction`
-  checks gather offsets, cancellation and a change of plan at 15 and 16
-  outputs, including reuse of the scratch on subsequent samples.
+  checks gather offsets, cancellation and scratch reuse across panel sizes.
+  It exercises both ways of initializing the sum, starting from zero at 15
+  outputs and from the first product at 16.
 - `weighted_device_columns_keep_four_moments_across_five_blocks`
   checks unequal block weights and distinct real moments without
   reconstructing a second copy of the device table.
