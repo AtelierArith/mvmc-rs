@@ -54,7 +54,7 @@ use crate::state::{
 /// Lower bound on the squared Frobenius norm before we treat the
 /// reconstructed `inv_m` as numerically zero. Matches the upstream
 /// `max_abs2 < 1e-14^2` guard in `calculate_m_all_child_fcmp!`.
-const MIN_ABS2: f64 = 1.0e-28;
+pub(crate) const MIN_ABS2: f64 = 1.0e-28;
 
 /// Number of spin-adjusted Slater indices that fit in the local gather buffer.
 const INLINE_SITES: usize = 256;
@@ -64,7 +64,7 @@ const INLINE_SITES: usize = 256;
 /// The Julia kernels return a single `Int` info code; we keep the same
 /// information but split it into a typed enum so the caller does not
 /// have to memorise the numeric meaning.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CalcMAllError {
     /// Checked input/storage precondition, not numeric INFO.
     InputShape {

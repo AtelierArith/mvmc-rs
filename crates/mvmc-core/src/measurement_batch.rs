@@ -81,8 +81,7 @@ pub(crate) fn resolve_batch_size(n_samples: usize, n_qp: usize) -> usize {
         .min(n_samples.max(1))
 }
 
-/// Smallest squared plane entry that `calc_m_all_real` accepts (its `MIN_ABS2`).
-const MIN_ABS2: f64 = 1.0e-28;
+use crate::pfaffian::{CalcMAllError, MIN_ABS2};
 
 /// Stage A of the real, non-FSZ measurement.
 ///
@@ -106,7 +105,9 @@ pub fn stage_a_pfaffian(
     }
     if n == 0 || n_qp == 0 {
         for &slot in active {
-            batch.status[slot] = SlotStatus::Failed;
+            batch.status[slot] = SlotStatus::Failed(CalcMAllError::InputShape {
+                reason: "empty measurement",
+            });
         }
         return;
     }
@@ -114,12 +115,16 @@ pub fn stage_a_pfaffian(
     let assembled = assemble_planes(slater, &batch.ele_idx, active, n_site, n_elec, n_qp, &mut x);
     let out = pfaffian_inverse_in_place(&mut x, n, assembled.len());
     for (a, &slot) in active.iter().enumerate() {
-        let planes_ok = (0..n_qp).all(|qp| {
+        let failure = (0..n_qp).find_map(|qp| {
             let plane = a * n_qp + qp;
-            assembled[plane] && out.outcome[plane] == PlaneOutcome::Ok
+            assembled[plane].or_else(|| match out.outcome[plane] {
+                PlaneOutcome::Ok => None,
+                PlaneOutcome::ZeroPivot { row } => Some(CalcMAllError::ZeroPivot { qp, info: row }),
+                PlaneOutcome::NonFinite => Some(CalcMAllError::NonFinitePfaffian { qp }),
+            })
         });
-        if !planes_ok {
-            batch.status[slot] = SlotStatus::Failed;
+        if let Some(error) = failure {
+            batch.status[slot] = SlotStatus::Failed(error);
             continue;
         }
         let set = &mut batch.real[slot];
@@ -157,7 +162,7 @@ fn assemble_planes(
     n_elec: usize,
     n_qp: usize,
     x: &mut Vec<f64>,
-) -> Vec<bool> {
+) -> Vec<Option<CalcMAllError>> {
     let n = 2 * n_elec;
     let n2 = 2 * n_site;
     let nn = n * n;
@@ -175,7 +180,7 @@ fn assemble_planes(
     // assembler, including its all-zero threshold, on disjoint output windows.
     // Invalid electron sites must zero the whole plane before the factorization reads
     // it, matching the former sample-first serial loop (#586).
-    let mut assembled = vec![false; planes];
+    let mut assembled = vec![None; planes];
     crate::threading::for_each_chunk_pair_mut(
         x,
         nn,
@@ -194,11 +199,11 @@ fn assemble_planes(
                     let maximum =
                         fused_max.unwrap_or_else(|| crate::pfaffian::max_abs2_real(plane));
                     let too_small = maximum < MIN_ABS2;
-                    !too_small
+                    too_small.then_some(CalcMAllError::AllZero { qp })
                 }
-                Err(_) => {
+                Err(error) => {
                     plane.fill(0.0);
-                    false
+                    Some(error)
                 }
             };
         },
@@ -255,7 +260,7 @@ pub enum SlotStatus {
     /// Saved configuration is empty/invalid, no table was built.
     Skipped,
     /// `CalculateMAll` failed (C `info != 0`): the sample is not measured.
-    Failed,
+    Failed(CalcMAllError),
     /// Tables are stored in the batch.
     Ready,
 }
@@ -444,14 +449,12 @@ mod tests {
         let configs = vec![vec![0, 2, 1, 3], vec![3, 1, 0, 2], vec![0, 1, 0, 1]];
         let mut batch = setup(n_elec, n_qp, &configs);
         stage_a_pfaffian(&slater, &mut batch, &[0, 1, 2], n_site, n_elec, n_qp);
-        assert_eq!(
-            batch.status[..3],
-            [SlotStatus::Ready, SlotStatus::Failed, SlotStatus::Ready]
-        );
+        assert_eq!(batch.status[0], SlotStatus::Ready);
+        assert_eq!(batch.status[2], SlotStatus::Ready);
         let pool = ThreadedPfaPackWorkspace::new(2 * n_elec, 1);
         let mut inv = InvMColMajor::<f64>::zeros(n_qp, n_elec);
         let mut pf = vec![0.0; n_qp];
-        assert!(crate::pfaffian::calc_m_all_real(
+        let error = crate::pfaffian::calc_m_all_real(
             &configs[1],
             &slater,
             &mut inv,
@@ -462,7 +465,36 @@ mod tests {
             n_elec,
             &pool,
         )
-        .is_err());
+        .unwrap_err();
+        assert_eq!(batch.status[1], SlotStatus::Failed(error));
+    }
+
+    #[test]
+    fn first_failed_qp_supplies_the_repair_info() {
+        use crate::sampling::repair::{DriftRecord, RepairSettings, SamplerRepair};
+        let mut slater = skew_slater(3, 4);
+        let plane = slater.qp_slice_mut(1);
+        plane.fill(0.);
+        plane[8] = 2.;
+        plane[1] = -2.;
+        // A later all-zero QP must not override the pivot failure.
+        slater.qp_slice_mut(2).fill(0.);
+        let mut batch = setup(2, 3, &[vec![0, 1, 0, 1]]);
+        stage_a_pfaffian(&slater, &mut batch, &[0], 4, 2, 3);
+        let SlotStatus::Failed(error) = batch.status[0] else {
+            panic!("expected singular plane")
+        };
+        assert_eq!(error, CalcMAllError::ZeroPivot { qp: 1, info: 3 });
+        let mut repair = SamplerRepair::new(
+            RepairSettings {
+                enabled: true,
+                logging: true,
+            },
+            3,
+        )
+        .unwrap();
+        repair.measure_factor_failure(0, crate::run::calc_m_all_c_info(&error));
+        assert!(matches!(repair.pending_records(), [DriftRecord::Event(event)] if event.info == 3));
     }
 
     /// Planes are assembled sample by sample, QP by QP, in `active` order, and a plane with an
@@ -489,7 +521,7 @@ mod tests {
         let mut x = vec![f64::NAN; 7];
         let usable = assemble_planes(&slater, &ele_idx, &[3, 2, 0], 4, 2, 3, &mut x);
         assert_eq!(
-            usable,
+            usable.iter().map(Option::is_none).collect::<Vec<_>>(),
             [true, true, true, false, false, false, true, true, true]
         );
         // Independently enumerated column-major source submatrices. Each subsequent QP adds

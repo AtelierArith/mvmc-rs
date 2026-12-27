@@ -619,7 +619,7 @@ mod tests {
         };
         let mut coordinated = Vec::new();
         assert_eq!(
-            coordinate_normal_setup(Err(error.clone()), |status| {
+            coordinate_normal_setup(Err(error), |status| {
                 coordinated.push(status);
                 Ok(status)
             }),
