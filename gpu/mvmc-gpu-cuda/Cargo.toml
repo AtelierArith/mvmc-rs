@@ -45,7 +45,7 @@ libloading = "0.8"
 # Direct driver calls are confined to the profiling example and the PCI identity test.
 cudarc = { workspace = true }
 # CPU batched Pfaffian reference of the resident interval tests.
-mvmc-gpu = { path = "../../crates/mvmc-gpu" }
+mvmc-gpu = { path = "../../crates/mvmc-gpu", default-features = false }
 # Public CUDA Cholesky comparison (issue #860).
 tenferro-linalg = { version = "=0.17.0", default-features = false, features = ["cuda", "dtype-f64"] }
 

@@ -111,7 +111,7 @@ fn check_invariants<T: TestScalar>(backend: Backend, n: usize) {
 
 #[test]
 fn cpu_backends_satisfy_pf_squared_det_and_identity_residual() {
-    for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+    for &backend in Backend::AVAILABLE {
         for n in [2usize, 8, 32] {
             check_invariants::<f64>(backend, n);
             check_invariants::<Complex64>(backend, n);
@@ -130,10 +130,12 @@ fn pfaffian_of_2x2_has_the_sign_of_the_upper_entry() {
     };
     // pfapack computes pf = A[0,1] with no arithmetic, so it is exact. The tensor-native path
     // computes the same value through tenferro ops; allow a few ulps of |pf| = 3.
-    for (backend, tol) in [
-        (Backend::CpuPfapack, 0.0),
-        (Backend::TenferroNative, 4.0 * f64::EPSILON * 3.0),
-    ] {
+    for &backend in Backend::AVAILABLE {
+        let tol = match backend {
+            Backend::CpuPfapack => 0.,
+            #[cfg(feature = "tensor-reference")]
+            Backend::TenferroNative => 4.0 * f64::EPSILON * 3.,
+        };
         let out = pfaffian_inverse_batched(&backend, &planes, 2, 1, 1).unwrap();
         assert_eq!(out.pf.len(), 1);
         assert!(
@@ -157,7 +159,7 @@ fn statuses<T: TestScalar>(backend: Backend) -> BatchedPfaffian<T> {
 
 #[test]
 fn zero_and_nan_planes_report_status_and_isolate_failures() {
-    for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+    for &backend in Backend::AVAILABLE {
         let out = statuses::<f64>(backend);
         assert_eq!(out.status[0], PlaneStatus::Ok);
         assert_eq!(
@@ -191,6 +193,7 @@ fn check_tridiagonal_overflow(backend: Backend) {
     }
 }
 
+#[cfg(feature = "tensor-reference")]
 #[test]
 fn tridiagonal_overflow_tensor_distinguishes_intermediates_from_the_inverse() {
     check_tridiagonal_overflow(Backend::TenferroNative);
@@ -209,7 +212,7 @@ fn an_overflowing_rank_two_coefficient_preserves_other_columns() {
         check_rank_two_overflow(n, &out.inv, &out.pf, &out.status);
     }
     for n in [4, 6] {
-        for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+        for &backend in Backend::AVAILABLE {
             check::<f64>(backend, n);
             check::<Complex64>(backend, n);
         }
@@ -224,7 +227,7 @@ fn mixed_batch_preserves_bounded_pivot_ratios() {
         check_bounded_pivots(n, &input, &out.inv, &out.pf, &out.status);
     }
     for n in [4, 8, 64] {
-        for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+        for &backend in Backend::AVAILABLE {
             check::<f64>(backend, n);
             check::<Complex64>(backend, n);
         }
@@ -261,7 +264,7 @@ fn subnormal_reciprocal_distinguishes_finite_neighbors_in_mixed_batches() {
                 plane[i + 1 + i * n] = -value;
             }
         }
-        for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+        for &backend in Backend::AVAILABLE {
             let out = pfaffian_inverse_batched(&backend, &a, n, 3, 2).unwrap();
             for (q, (&z, inv)) in pivots.iter().zip(out.inv.chunks_exact(n * n)).enumerate() {
                 let tag = (backend, n, k, q);
@@ -310,7 +313,7 @@ fn subnormal_pivot_distinguishes_mixed_quotient_overflow_in_both_backends() {
             plane[i + 1 + i * 4] = -v;
         }
     }
-    for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+    for &backend in Backend::AVAILABLE {
         let out = pfaffian_inverse_batched(&backend, &input, 4, 4, 2).unwrap();
         for (q, (p, ok)) in cases.into_iter().enumerate() {
             let b = &out.inv[q * 16..(q + 1) * 16];
@@ -376,7 +379,7 @@ fn normal_pivot_keeps_the_last_finite_quotient_in_both_triangles() {
                 plane[i + 1 + i * 4] = -v;
             }
         }
-        for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+        for &backend in Backend::AVAILABLE {
             let out = pfaffian_inverse_batched(&backend, &input, 4, cases.len(), 2).unwrap();
             for (q, inv) in out.inv.as_chunks::<16>().0.iter().enumerate() {
                 let (z, value, t, finite) = cases[q / 2];
@@ -445,7 +448,7 @@ fn normal_pivot_rejects_true_overflow_before_panel_skew_restoration() {
                 plane[i + 1 + i * n] = -z;
             }
         }
-        for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+        for &backend in Backend::AVAILABLE {
             let out = pfaffian_inverse_batched(&backend, &input, n, 2, 1).unwrap();
             assert_eq!(
                 out.status,
@@ -497,7 +500,7 @@ fn complex_product_overflow_in_the_tridiagonal_solve_preserves_finite_sums() {
                 plane[i + 1 + i * n] = -v;
             }
         }
-        for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+        for &backend in Backend::AVAILABLE {
             let out = pfaffian_inverse_batched(&backend, &input, n, cases.len(), 1).unwrap();
             for (q, (d, r, t)) in cases.into_iter().enumerate() {
                 let tag = (backend, n, d, r, t);
@@ -565,7 +568,7 @@ fn tridiagonal_product_resolves_the_overflow_midpoint_before_rounding() {
             a[i + 1 + i * 6] = -v;
         }
     }
-    for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+    for &backend in Backend::AVAILABLE {
         let out = pfaffian_inverse_batched(&backend, &input, 6, 2, 2).unwrap();
         for (q, (_, _, finite)) in cases.into_iter().enumerate() {
             let inv = &out.inv[q * 36..(q + 1) * 36];
@@ -605,7 +608,7 @@ fn a_finite_tridiagonal_product_preserves_the_smaller_component() {
                 plane[i + 1 + i * n] = -v;
             }
         }
-        for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+        for &backend in Backend::AVAILABLE {
             let out = pfaffian_inverse_batched(&backend, &input, n, 2, 1).unwrap();
             assert_eq!(out.status, [PlaneStatus::Ok; 2]);
             for inv in out.inv.chunks_exact(n * n) {
@@ -651,7 +654,7 @@ fn subnormal_pivot_keeps_the_reciprocal_product_in_both_triangles() {
             plane[i + 1 + i * 4] = -v;
         }
     }
-    for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+    for &backend in Backend::AVAILABLE {
         let out = pfaffian_inverse_batched(&backend, &input, 4, 2, 2).unwrap();
         for (q, inv) in out.inv.as_chunks::<16>().0.iter().enumerate() {
             assert!((out.pf[q] - z).norm() <= f64::from_bits(1));
@@ -771,7 +774,7 @@ fn coupled_rank_two_preserves_every_cofactor_in_a_mixed_batch() {
             }
         }
     }
-    for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+    for &backend in Backend::AVAILABLE {
         check::<f64>(backend, false);
         check::<Complex64>(backend, false);
         check::<Complex64>(backend, true);

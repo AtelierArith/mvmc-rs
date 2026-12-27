@@ -1,4 +1,9 @@
-//! Batched Pfaffian and inverse of skew-symmetric planes (issue #423).
+//! CPU references for batched Pfaffian and inverse validation (issue #423).
+//!
+//! Resident CUDA execution lives in the standalone `gpu/mvmc-gpu-cuda`
+//! workspace. Its tests use this crate with default features disabled.
+//! The default `tensor-reference` feature also builds the portable CPU
+//! formulation and enables the `tenferro_native_bench` example.
 //!
 //! The API works on a `[n, n, NQP, B]` column-major layout: plane `p = q + NQP * b`
 //! occupies `data[p*n*n .. (p+1)*n*n]` and is itself column-major (`A[i, j] =
@@ -25,7 +30,7 @@
 //!
 //! * [`Backend::CpuPfapack`]: a loop over `pfapack` per plane. The CUDA kernel of the standalone
 //!   workspace `gpu/mvmc-gpu-cuda` is validated against it.
-//! * [`Backend::TenferroNative`]: the same algorithm expressed as batched tenferro tensor
+//! * `Backend::TenferroNative`: the same algorithm expressed as batched tenferro tensor
 //!   operations on `CpuEngine` (reference for a device-portable formulation).
 //!
 //! Nothing here is wired into the production sampler.
@@ -34,6 +39,7 @@
 
 mod cpu;
 mod scalar;
+#[cfg(feature = "tensor-reference")]
 mod tenferro_native;
 
 #[doc(hidden)]
@@ -97,6 +103,7 @@ pub enum Backend {
     /// pfapack per plane, one thread.
     CpuPfapack,
     /// Batched tenferro tensor operations on a serial `CpuEngine`.
+    #[cfg(feature = "tensor-reference")]
     TenferroNative,
 }
 
@@ -136,9 +143,17 @@ fn exceeds_range<T: PfScalar>(pf: T, input: &[T], n: usize) -> bool {
 }
 
 impl Backend {
+    /// CPU backends compiled into this build.
+    pub const AVAILABLE: &'static [Self] = &[
+        Self::CpuPfapack,
+        #[cfg(feature = "tensor-reference")]
+        Self::TenferroNative,
+    ];
+
     fn run<T: PfScalar>(&self, planes: Vec<T>, n: usize, count: usize) -> Result<BatchOutput<T>> {
         match self {
             Self::CpuPfapack => Ok(cpu::run(planes, n, count)),
+            #[cfg(feature = "tensor-reference")]
             Self::TenferroNative => tenferro_native::run(planes, n, count),
         }
     }

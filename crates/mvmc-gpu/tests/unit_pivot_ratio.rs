@@ -6,8 +6,6 @@ use num_complex::Complex64 as Z;
 #[path = "../../../tests/support/binary_pivot.rs"]
 mod binary_pivot;
 
-const BACKENDS: [Backend; 2] = [Backend::CpuPfapack, Backend::TenferroNative];
-
 fn plane(n: usize, p: Z, u: Z, delta: Z) -> Vec<Z> {
     let mut a = vec![Z::ZERO; n * n];
     a[n] = delta - 1.;
@@ -40,7 +38,7 @@ fn check_unit_ratios(n: usize, p: Z, u: Z) {
         .into_iter()
         .flat_map(|d| plane(n, p, u, d))
         .collect::<Vec<_>>();
-    for backend in BACKENDS {
+    for &backend in Backend::AVAILABLE {
         let out = pfaffian_inverse_batched(&backend, &input, n, 2, 3).unwrap();
         for (q, &d) in deltas.iter().enumerate() {
             let b = &out.inv[q * n * n..(q + 1) * n * n];
@@ -104,7 +102,7 @@ fn only_isolated_exact_ratios_are_corrected() {
     // A disconnected pair has a zero separator before the last pivot.
     let mut c = plane(6, p, Z::ONE, Z::ZERO);
     c[3 + 4 * 6] = Z::ZERO;
-    for backend in BACKENDS {
+    for &backend in Backend::AVAILABLE {
         let out = pfaffian_inverse_batched(&backend, &a, 4, 1, 2).unwrap();
         assert_eq!(
             out.status,
@@ -142,7 +140,7 @@ fn a_repaired_column_keeps_the_neighbouring_cancellation_in_one_plane() {
     let mut batch = a.to_vec();
     a[3 * 6] += d;
     batch.extend(a);
-    for backend in BACKENDS {
+    for &backend in Backend::AVAILABLE {
         let out = pfaffian_inverse_batched(&backend, &batch, 6, 2, 1).unwrap();
         assert_eq!(
             out.status,
@@ -275,7 +273,7 @@ fn subnormal_last_pivot_distinguishes_a_large_inverse_from_true_overflow() {
                 expected.push(pf);
             }
         }
-        for backend in BACKENDS {
+        for &backend in Backend::AVAILABLE {
             let out = pfaffian_inverse_batched(&backend, &inputs, n, 2, 2).unwrap();
             let tol = 16. * f64::EPSILON;
             for (k, &pf) in expected.iter().enumerate() {
@@ -309,7 +307,7 @@ fn check_four_rows(p: Z, cases: &[([Z; 6], Z)]) {
         inputs.extend(m);
         expected.push((pf, [-g, f, -e, -c, b, -a]));
     }
-    for backend in BACKENDS {
+    for &backend in Backend::AVAILABLE {
         let out = pfaffian_inverse_batched(&backend, &inputs, 4, 1, expected.len()).unwrap();
         for (q, &(pf, cofactors)) in expected.iter().enumerate() {
             let plane = &out.inv[q * 16..(q + 1) * 16];
@@ -370,7 +368,7 @@ fn one_column_can_need_both_a_corrected_and_an_unmodified_entry() {
             a[4 + 5 * 6] = p;
             batch.extend(a);
         }
-        for backend in BACKENDS {
+        for &backend in Backend::AVAILABLE {
             let out = pfaffian_inverse_batched(&backend, &batch, 6, 3, 1).unwrap();
             assert_eq!(
                 out.status,
@@ -433,7 +431,7 @@ fn reflected_pivot_preserves_zero_minors_in_the_final_triangular_product() {
         a[5 + 7 * 8] = p * q;
         planes.extend(a);
     }
-    for backend in BACKENDS {
+    for &backend in Backend::AVAILABLE {
         let out = pfaffian_inverse_batched(&backend, &planes, 8, 1, 2).unwrap();
         for k in 0..2 {
             assert_eq!(out.status[k], PlaneStatus::Ok);
@@ -474,7 +472,7 @@ fn check_linked_quartet(
         }
         batch.extend(a);
     }
-    for backend in BACKENDS {
+    for &backend in Backend::AVAILABLE {
         let out = pfaffian_inverse_batched(&backend, &batch, N, 1, cases.len()).unwrap();
         let tol = 16. * f64::EPSILON;
         for (k, ([a, b, c, d, e, f], pf, overflow)) in cases.into_iter().enumerate() {
@@ -601,7 +599,7 @@ fn a_vanishing_product_can_still_connect_the_two_inverse_blocks() {
         }
         batch.extend(a);
     }
-    for backend in BACKENDS {
+    for &backend in Backend::AVAILABLE {
         let out = pfaffian_inverse_batched(&backend, &batch, 6, 1, 4).unwrap();
         assert_eq!(
             out.status,
@@ -661,7 +659,7 @@ fn a_weak_link_preserves_inverse_entries_on_either_side_of_a_quartet() {
         inputs.extend(a);
         expected.push((start, -p * g * d, (l / d) * r, (-l / d) / p));
     }
-    for backend in BACKENDS {
+    for &backend in Backend::AVAILABLE {
         let out = pfaffian_inverse_batched(&backend, &inputs, N, 2, 2).unwrap();
         let tol = 16. * f64::EPSILON;
         for (k, &(start, pf, corner, other)) in expected.iter().enumerate() {
@@ -729,7 +727,7 @@ fn a_tiny_attached_pair_preserves_the_isolated_head() {
             }
             inputs.extend(a);
         }
-        for backend in BACKENDS {
+        for &backend in Backend::AVAILABLE {
             let out = pfaffian_inverse_batched(&backend, &inputs, N, 1, cases.len()).unwrap();
             for (i, &(_, base_pf)) in cases.iter().enumerate() {
                 let pf = base_pf * (h * f);
@@ -774,7 +772,7 @@ fn check_bounded_batch(cases: &[([Z; 6], f64, bool)], reverse: bool) {
         }
         inputs.extend(a);
     }
-    for backend in BACKENDS {
+    for &backend in Backend::AVAILABLE {
         let out = pfaffian_inverse_batched(&backend, &inputs, 4, 2, cases.len() / 2).unwrap();
         for (k, &(upper, d, overflow)) in cases.iter().enumerate() {
             let status = if d == 0. {

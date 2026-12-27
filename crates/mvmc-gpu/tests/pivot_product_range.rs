@@ -42,7 +42,7 @@ fn check<T: TestScalar>() {
             plane[i + 1 + i * 6] = -v;
         }
     }
-    for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+    for &backend in Backend::AVAILABLE {
         let out = pfaffian_inverse_batched(&backend, &a, 6, 3, 2).unwrap();
         for (q, (_, status, expected)) in cases.into_iter().enumerate() {
             let tag = (backend, q);
@@ -106,7 +106,7 @@ fn an_extreme_plane_preserves_both_lanes_without_changing_its_neighbor() {
             plane[i + 1 + i * 6] = -v;
         }
     }
-    for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+    for &backend in Backend::AVAILABLE {
         let out = pfaffian_inverse_batched(&backend, &batch, 6, 3, 1).unwrap();
         for (q, pf) in out.pf.iter().enumerate() {
             assert_eq!(out.status[q], PlaneStatus::Ok, "{backend:?} {q}");

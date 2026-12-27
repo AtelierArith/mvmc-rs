@@ -33,7 +33,7 @@ fn mixed_growth<T: TestScalar>(n: usize, connected: bool, phased: bool) {
     } else {
         ZeroPivot { row: n - 6 }
     };
-    for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+    for &backend in Backend::AVAILABLE {
         let out = pfaffian_inverse_batched(&backend, &input, n, 2, 2).unwrap();
         assert_eq!(
             out.status,
@@ -85,7 +85,7 @@ fn forced_product_distinguishes_the_finite_limit_from_overflow() {
         for (h, x) in [(1., f64::MAX / 4.), (1., top), (big, top), (1.5 * big, top)] {
             input.extend(rank_two_growth_with_x::<T>(n, true, h, true, x).0);
         }
-        for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+        for &backend in Backend::AVAILABLE {
             let out = pfaffian_inverse_batched(&backend, &input, n, 2, 2).unwrap();
             assert_eq!(
                 out.status,
@@ -120,7 +120,7 @@ fn check_large_first_pair<T: TestScalar>(n: usize, h: f64, below: f64, phased: b
             col[j..].fill(T::from_pair(f64::NAN, f64::NAN));
         }
     }
-    for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+    for &backend in Backend::AVAILABLE {
         let out = pfaffian_inverse_batched(&backend, &input, n, 1, 1).unwrap();
         assert_eq!(out.status, [PlaneStatus::Ok], "{backend:?} n={n}");
         // Row 1 has only A10. Spurious B05 of order epsilon would
@@ -180,7 +180,7 @@ fn direct_inverse_obeys_singleton_rows_at_ordinary_exponents() {
                 col[j..].fill(T::from_pair(f64::NAN, f64::NAN));
             }
         }
-        for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+        for &backend in Backend::AVAILABLE {
             let out = pfaffian_inverse_batched(&backend, &input, n, 2, 3).unwrap();
             let mut status = [PlaneStatus::Ok; 6];
             status[5] = PlaneStatus::ZeroPivot { row: n - 1 };
@@ -215,7 +215,7 @@ fn scaled_pfaffian_survives_an_overflowing_inverse() {
         let (mut input, pf, _) = rank_two_growth_with_x::<T>(n, true, h, phased, 1.);
         let (a, next_pf, expected) = rank_two_growth_with_x::<T>(n, true, h, phased, 2.);
         input.extend_from_slice(&a);
-        for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+        for &backend in Backend::AVAILABLE {
             let out = pfaffian_inverse_batched(&backend, &input, n, 2, 1).unwrap();
             assert_eq!(out.status, [PlaneStatus::NonFinite, PlaneStatus::Ok]);
             // Three pivot products and the final sign in both complex lanes.
@@ -263,7 +263,7 @@ fn range_retry_rejects_lost_inputs_and_unrepresentable_outputs() {
                 input[a][i + n * (i + 1)] = T::from_pair(v, 0.);
             }
         }
-        for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+        for &backend in Backend::AVAILABLE {
             let out =
                 pfaffian_inverse_batched(&backend, &input.concat(), n, input.len(), 1).unwrap();
             assert_eq!(out.status, [PlaneStatus::NonFinite; 5], "{backend:?}");
