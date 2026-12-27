@@ -1,0 +1,29 @@
+# CPU measurement audit (#1563)
+
+Linux x86_64, Rust 1.101.0, test-fast, tenferro 0.17 CPU, default features.
+No Julia runtime or external BLAS was used. The host was shared.
+
+For the 32-electron, three-term, five-QP case of
+`transfer_panels_keep_qp_last_and_preserve_the_electron_reduction`, a local
+Instant probe timed the gather and PreparedDot execution separately inside
+the electron loop. Across 1,002 calls (500 extra repetitions at each of
+the two matching cases), median sums per call were 9.38 µs gathering and
+169.56 µs dispatching and executing 32 dots. This probe included clock
+overhead and excluded final projection. Multi-output panels now accumulate
+directly in electron order. Keep the single-output contiguous dot because
+its summation tree is observable in the cancellation fixture.
+
+The full `measurement_batch_422` test binary took 998 ms before (51491131)
+and 962 ms after (medians of 11 interleaved runs per revision after one warmup,
+including process startup and fixture I/O). Build both with
+`cargo nextest run --workspace --cargo-profile test-fast --locked -E 'binary(measurement_batch_422)'`
+and time each binary with `taskset -c 12 BINARY --test-threads=1`. These
+measurements cover several modes and do not isolate kernel throughput.
+
+Keep the batched factorization buffer. The solver destructively overwrites
+dense planes and zeros failures, whereas slots have padding, opposite inverse
+sign and must retain their previous contents on failure. Writing directly to
+slots would require rollback or changing the failure contract. FSZ stage A
+borrows saved spins. Stage B needs independent configuration snapshots while
+the energy and Green consumers borrow the entire state mutably. Their storage
+and the derivative, spin-weight and orbital scratch now survive across samples.

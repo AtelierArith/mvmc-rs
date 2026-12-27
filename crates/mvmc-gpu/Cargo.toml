@@ -1,19 +1,31 @@
 [package]
 name = "mvmc-gpu"
 version = "0.0.0"
-description = "Batched Pfaffian and inverse over [n,n,NQP,B] skew-symmetric planes: the pfapack reference and the tenferro tensor-native formulation (the CUDA kernel lives in gpu/mvmc-gpu-cuda)"
+description = "CPU Pfaffian references and benchmark for validating the standalone mvmc-gpu-cuda workspace"
 license = "GPL-3.0-or-later"
 edition.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+default = ["tensor-reference"]
+tensor-reference = ["dep:tenferro-cpu", "dep:tenferro-linalg", "dep:tenferro-runtime"]
+
+[[example]]
+name = "tenferro_native_bench"
+required-features = ["tensor-reference"]
+
+[[test]]
+name = "tenferro_native"
+required-features = ["tensor-reference"]
+
 [dependencies]
 pfapack = { workspace = true }
 num-complex = { workspace = true }
 thiserror = { workspace = true }
 tenferro-tensor = { workspace = true }
-tenferro-linalg = { workspace = true }
+tenferro-linalg = { optional = true, workspace = true }
 # Gather indices are normalized to i64 by the CPU backend.
-tenferro-cpu = { workspace = true, features = ["dtype-i64"] }
-tenferro-runtime = { workspace = true }
+tenferro-cpu = { optional = true, workspace = true, features = ["dtype-i64"] }
+tenferro-runtime = { optional = true, workspace = true }

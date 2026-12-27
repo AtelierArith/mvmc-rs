@@ -101,7 +101,7 @@ fn check<T: TestScalar>(n: usize, backend: Backend) {
 #[test]
 fn tridiagonal_underflow_keeps_normal_inverse_entries_in_mixed_batches() {
     for n in [6, 64, 128] {
-        for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+        for &backend in Backend::AVAILABLE {
             check::<f64>(n, backend);
             check::<Complex64>(n, backend);
         }
@@ -130,7 +130,7 @@ fn a_nonzero_rhs_and_an_ordinary_complex_lane_survive_the_same_step() {
             })
             .collect();
         let tol = 16. * f64::EPSILON;
-        for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+        for &backend in Backend::AVAILABLE {
             let out = pfaffian_inverse_batched(&backend, &planes, n, offsets.len(), 1).unwrap();
             for (q, r) in offsets.into_iter().enumerate() {
                 let tag = (backend, n, r, phased, reversed);

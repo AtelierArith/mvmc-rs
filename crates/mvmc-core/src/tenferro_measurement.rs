@@ -11,7 +11,7 @@
 //!   ratio is the C-order expression
 //!   `new_ip = -sum_qp w_qp * pf_qp * (sum_msj inv_qp[msj,msa] * S_qp[rsa,rsj])`,
 //!   evaluated for all active terms in `[term, QP]` panels, one electron slot at a time.
-//!   Each `dot_general` accumulates products into a panel with both axes batched. The
+//!   Multiple outputs gather directly into the panel in electron order. The
 //!   per-term projection ratio and the term-ordered `-value * proj_ratio * new_ip / ip`
 //!   accumulation are unchanged host code.
 //! * Slater derivative: `SlaterElmDiff`'s per-QP scatter
@@ -113,7 +113,8 @@ fn sector_qp_reduction(
     w_t.dot_general(&inv_t, config, engine)
 }
 
-/// One inverse and Slater gather panel plus their accumulated products.
+/// CalH1 accumulates products directly into the ratio panel for multiple outputs.
+/// Only the single-output dot needs contiguous inverse and Slater operands.
 #[derive(Default)]
 struct TransferScratch {
     /// Inverse and Slater offsets for one electron, column-major [2, term].
@@ -138,12 +139,10 @@ impl TransferScratch {
         // tenferro 0.17 reduces a contiguous [electron, term, QP] tensor with a
         // different addition tree. Stream [term, QP] products in electron order.
         let single = count == 1;
-        let tile = [if single { n_size } else { 1 }, terms, n_qp];
-        let len = tile[0] * count;
         self.offsets
             .resize(if n_qp > 1 { terms } else { 0 }, [0; 2]);
-        self.inverse.resize(len, 0.);
-        self.slater.resize(len, 0.);
+        self.inverse.resize(if single { n_size } else { 0 }, 0.);
+        self.slater.resize(self.inverse.len(), 0.);
         self.ratio.resize(count, 0.);
         let slater = &input.state.slater_matrix.slater_elm_real;
         let inv = &input.state.slater_matrix.inv_m_real;
@@ -153,67 +152,71 @@ impl TransferScratch {
         let planes = inv.as_slice()[..n_qp * inv_stride]
             .chunks_exact(inv_stride)
             .zip(slater.as_slice()[..n_qp * slater_stride].chunks_exact(slater_stride));
-        engine.with_exec(|exec| -> tenferro_tensor::Result<()> {
-            if self.plan.as_ref().is_none_or(|(dims, _)| dims != &tile) {
-                let dot = DotGeneralConfig {
-                    lhs_contracting_dims: [0].into_iter().collect(),
-                    rhs_contracting_dims: [0].into_iter().collect(),
-                    lhs_batch_dims: (1..3).collect(),
-                    rhs_batch_dims: (1..3).collect(),
-                };
-                let operands = DotLayout::col_major(&tile);
-                let output = DotLayout::col_major(&shape);
-                let plan = PreparedDot::new(exec, operands.clone(), operands, output, &dot)?;
-                self.plan = Some((tile, plan));
-            }
-            let (_, plan) = self.plan.as_ref().expect("prepared transfer tile");
-            // tcontract 0.22's inner_product starts strided dots below 16 outputs
-            // from zero. Larger batches start at the first product.
-            let mut beta = if (2..16).contains(&count) {
-                self.ratio.fill(0.);
-                1.
-            } else {
-                0.
+        // The old batched dot used beta=1 with zero-initialized output for 2..16
+        // entries, and beta=0 on the first electron for larger panels.
+        let start_from_zero = (2..16).contains(&count);
+        if start_from_zero {
+            self.ratio.fill(0.);
+        }
+        for (msj, &occupied) in input.ele_idx[..n_size].iter().enumerate() {
+            let spin_offset = if msj < ctx.n_elec { 0 } else { ctx.n_site };
+            let occupied = occupied as usize;
+            // Every QP uses the same moved-site substitution and the same
+            // local indices. Only cache the pair when another plane reuses it.
+            let pair = |act: &ActiveTerm| {
+                let site = if msj == act.msa { act.ri } else { occupied };
+                [
+                    msj + n_size * act.msa,
+                    act.rsa + n_site2 * (site + spin_offset),
+                ]
             };
-            for (msj, &occupied) in input.ele_idx[..n_size].iter().enumerate() {
-                let spin_offset = if msj < ctx.n_elec { 0 } else { ctx.n_site };
-                let occupied = occupied as usize;
-                // Every QP uses the same moved-site substitution and the same
-                // local indices. Only cache the pair when another plane reuses it.
-                let pair = |act: &ActiveTerm| {
-                    let site = if msj == act.msa { act.ri } else { occupied };
-                    [
-                        msj + n_size * act.msa,
-                        act.rsa + n_site2 * (site + spin_offset),
-                    ]
-                };
-                for (offset, act) in self.offsets.iter_mut().zip(&ctx.active) {
-                    *offset = pair(act);
+            for (offset, act) in self.offsets.iter_mut().zip(&ctx.active) {
+                *offset = pair(act);
+            }
+            for (qp, (inv_plane, slater_plane)) in planes.clone().enumerate() {
+                if single {
+                    let [i, j] = pair(&ctx.active[0]);
+                    self.inverse[msj] = inv_plane[i];
+                    self.slater[msj] = slater_plane[j];
+                    continue;
                 }
-                for (qp, (inv_plane, slater_plane)) in planes.clone().enumerate() {
-                    let start = if single { msj } else { terms * qp };
-                    let a = &mut self.inverse[start..start + terms];
-                    let b = &mut self.slater[start..start + terms];
-                    if n_qp == 1 {
-                        for (t, act) in ctx.active.iter().enumerate() {
-                            let [i, j] = pair(act);
-                            a[t] = inv_plane[i];
-                            b[t] = slater_plane[j];
-                        }
+                let row = &mut self.ratio[terms * qp..terms * (qp + 1)];
+                for (t, dst) in row.iter_mut().enumerate() {
+                    let [i, j] = if n_qp == 1 {
+                        pair(&ctx.active[t])
                     } else {
-                        for (t, &[i, j]) in self.offsets.iter().enumerate() {
-                            a[t] = inv_plane[i];
-                            b[t] = slater_plane[j];
-                        }
+                        self.offsets[t]
+                    };
+                    let product = inv_plane[i] * slater_plane[j];
+                    if msj == 0 && !start_from_zero {
+                        *dst = product;
+                    } else {
+                        *dst += product;
                     }
                 }
-                if !single || msj + 1 == n_size {
-                    plan.execute_in(exec, 1., &self.inverse, &self.slater, beta, &mut self.ratio)?;
-                    beta = 1.;
-                }
             }
-            Ok(())
-        })??;
+        }
+        // A single contiguous tenferro dot has its own summation tree.
+        if single {
+            let tile = [n_size, 1, 1];
+            engine.with_exec(|exec| -> tenferro_tensor::Result<()> {
+                if self.plan.as_ref().is_none_or(|(dims, _)| dims != &tile) {
+                    let dot = DotGeneralConfig {
+                        lhs_contracting_dims: [0].into_iter().collect(),
+                        rhs_contracting_dims: [0].into_iter().collect(),
+                        lhs_batch_dims: (1..3).collect(),
+                        rhs_batch_dims: (1..3).collect(),
+                    };
+                    let operands = DotLayout::col_major(&tile);
+                    let output = DotLayout::col_major(&shape);
+                    let plan = PreparedDot::new(exec, operands.clone(), operands, output, &dot)?;
+                    self.plan = Some((tile, plan));
+                }
+                let (_, plan) = self.plan.as_ref().expect("prepared transfer tile");
+                plan.execute_in(exec, 1., &self.inverse, &self.slater, 0., &mut self.ratio)?;
+                Ok(())
+            })??;
+        }
         TypedTensorView::from_col_major(&shape, &self.ratio)
     }
 }
@@ -222,10 +225,12 @@ impl TransferScratch {
 /// CPU engine.
 pub struct TenferroMeasurement {
     engine: SerialEngine,
-    /// Reuse the CalH1 operand and result panels across slots and samples (#753).
+    /// Reuse CalH1 scratch across slots and samples (#753, #1563).
     transfer: TransferScratch,
     /// Scratch of the C-order Slater derivative, for the samples outside the tensor class.
     slater_scratch: slater_derivative::SlaterDerivativeScratch,
+    orbital_sums: Vec<f64>,
+    spin_weights: Vec<f64>,
 }
 
 impl Default for TenferroMeasurement {
@@ -240,6 +245,8 @@ impl TenferroMeasurement {
         Self {
             engine: SerialEngine::new(),
             transfer: Default::default(),
+            orbital_sums: Vec::new(),
+            spin_weights: Vec::new(),
             slater_scratch: slater_derivative::SlaterDerivativeScratch::new(),
         }
     }
@@ -253,15 +260,32 @@ impl TenferroMeasurement {
         slater_diff_len: usize,
         timer: &mut CTimer<TIMED>,
     ) -> Result<MeasurementOutput, StageError> {
+        let mut slater_diff = vec![Complex64::ZERO; slater_diff_len];
+        let local_energy = self.measure_into(input, &mut slater_diff, timer)?;
+        Ok(MeasurementOutput {
+            local_energy,
+            slater_diff,
+        })
+    }
+
+    /// Reuse the caller's derivative storage across a measurement chain.
+    pub(crate) fn measure_into<const TIMED: bool>(
+        &mut self,
+        input: &mut MeasurementInput<'_>,
+        out: &mut [Complex64],
+        timer: &mut CTimer<TIMED>,
+    ) -> Result<Complex64, StageError> {
         let tensor = input.data.backflow.is_none() && tensor_class(input);
         let local_energy = if tensor {
             self.local_energy(input, timer)?
         } else {
             c_order_local_energy(input, timer)
         };
-        let slater_diff = if slater_diff_len == 0 {
-            Vec::new()
-        } else if tensor
+        if out.is_empty() {
+            return Ok(local_energy);
+        }
+        out.fill(Complex64::ZERO);
+        if tensor
             || (input.data.has_rbm_terms()
                 && input.data.modpara.nsrcg == 0
                 && input.data.i_flg_orbital_general == 0
@@ -269,14 +293,11 @@ impl TenferroMeasurement {
                 && input.data.backflow.is_none())
         {
             // RBM changes the local energy ratio but has no Slater derivative.
-            self.slater_diff(input, slater_diff_len, timer)?
+            self.slater_diff(input, out, timer)?
         } else {
-            self.scatter_slater_diff(input, slater_diff_len, timer)?
+            self.scatter_slater_diff(input, out, timer)?
         };
-        Ok(MeasurementOutput {
-            local_energy,
-            slater_diff,
-        })
+        Ok(local_energy)
     }
 
     /// Local energy: host diagonal terms plus the tensor-formulated real `CalH1` transfer
@@ -365,20 +386,19 @@ impl TenferroMeasurement {
     fn slater_diff<const TIMED: bool>(
         &mut self,
         input: &mut MeasurementInput<'_>,
-        slater_diff_len: usize,
+        out: &mut [Complex64],
         timer: &mut CTimer<TIMED>,
-    ) -> Result<Vec<Complex64>, StageError> {
-        let mut out = vec![Complex64::new(0.0, 0.0); slater_diff_len];
+    ) -> Result<(), StageError> {
         let data = input.data;
         let ip = input.ip;
         let n_site = data.modpara.nsite.max(0) as usize;
         let n_elec = data.modpara.nelec.max(0) as usize;
         if n_site == 0 || n_elec == 0 || ip.norm() == 0.0 {
-            return Ok(out);
+            return Ok(());
         }
         let weights = match data.qp_weights.as_ref() {
             Some(weights) => weights,
-            None => return Ok(out),
+            None => return Ok(()),
         };
         let n_qp_full = weights
             .qp_full_weight
@@ -386,14 +406,14 @@ impl TenferroMeasurement {
             .min(input.state.slater_matrix.pf_m.len());
         let n_slater = mvmc_expert_parsers::utils::parameter_init::n_slater(data);
         if n_qp_full == 0 || n_slater == 0 || out.len() < 2 * n_slater {
-            return Ok(out);
+            return Ok(());
         }
         let n_sp_gauss_leg = data.modpara.nsp_gauss_leg.max(1) as usize;
         if !slater_derivative::real_slater_weights(weights, n_qp_full, n_sp_gauss_leg) {
-            return self.scatter_slater_diff(input, slater_diff_len, timer);
+            return self.scatter_slater_diff(input, out, timer);
         }
         if input.state.slater_matrix.pf_m_real.is_empty() {
-            return self.scatter_slater_diff(input, slater_diff_len, timer);
+            return self.scatter_slater_diff(input, out, timer);
         }
         timer.start_diag(930, timer.diagnostics.slater);
         // The translation/orbital tables are the exact construction of the C-order kernel.
@@ -403,7 +423,9 @@ impl TenferroMeasurement {
         let n_sp = tables.n_sp_gauss_leg;
         let n_slater = tables.n_slater;
         let nn = n_size * n_size;
-        let mut acc = vec![0.0_f64; n_slater];
+        let acc = &mut self.orbital_sums;
+        acc.clear();
+        acc.resize(n_slater, 0.);
         let pf_m = &input.state.slater_matrix.pf_m_real;
         let inv = &input.state.slater_matrix.inv_m_real;
         // Translation sectors with any QP; sector `trans` owns QPs `trans*n_sp ..`.
@@ -417,7 +439,9 @@ impl TenferroMeasurement {
         // Column-major [4, n_sp, T]. The spin pair follows InvM[row=msj, col=msi] with the C
         // `SlaterElmDiff` coefficients cs / -cc / ss / -cs. Skipped sectors, QPs past
         // `n_qp_full` and missing spin-projection weights stay zero.
-        let mut w = vec![0.0_f64; 4 * n_sp * sectors];
+        let w = &mut self.spin_weights;
+        w.clear();
+        w.resize(4 * n_sp * sectors, 0.);
         for trans in (0..sectors).filter(|&t| active(t)) {
             for s in 0..n_sp {
                 let qp = trans * n_sp + s;
@@ -446,7 +470,7 @@ impl TenferroMeasurement {
         // storage (plane stride `n*n + 1`). One batched contraction over the QP axis.
         let a = self
             .engine
-            .exec(|engine| sector_qp_reduction(engine, &w, n_sp, sectors, inv))?;
+            .exec(|engine| sector_qp_reduction(engine, w, n_sp, sectors, inv))?;
         let a = a.host_data()?;
         // `a` is [4, n*n, T] (batch axis last): element (block, k, trans).
         for trans in (0..sectors).filter(|&t| active(t)) {
@@ -473,7 +497,7 @@ impl TenferroMeasurement {
             out[2 * orbidx + 1] = value * Complex64::new(0.0, 1.0);
         }
         timer.stop_diag(930, timer.diagnostics.slater);
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -567,13 +591,12 @@ impl TenferroMeasurement {
     fn scatter_slater_diff<const TIMED: bool>(
         &mut self,
         input: &mut MeasurementInput<'_>,
-        slater_diff_len: usize,
+        out: &mut [Complex64],
         timer: &mut CTimer<TIMED>,
-    ) -> Result<Vec<Complex64>, StageError> {
-        let mut out = vec![Complex64::new(0.0, 0.0); slater_diff_len];
+    ) -> Result<(), StageError> {
         if input.data.i_flg_orbital_general != 0 {
             slater_derivative::slater_elm_diff_fsz_with_scratch(
-                &mut out,
+                out,
                 input.ip,
                 input.ele_idx,
                 input.ele_spn,
@@ -585,7 +608,7 @@ impl TenferroMeasurement {
         } else {
             timer.start_diag(930, timer.diagnostics.slater);
             slater_derivative::slater_elm_diff_with_scratch_timed(
-                &mut out,
+                out,
                 input.ip,
                 input.ele_idx,
                 input.data,
@@ -598,7 +621,7 @@ impl TenferroMeasurement {
             )?;
             timer.stop_diag(930, timer.diagnostics.slater);
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -901,7 +924,7 @@ mod layout_tests {
             assert_eq!(new_ip.shape(), &[terms]);
             let scratch = &measurement.transfer;
             assert_eq!(scratch.offsets.len(), if n_qp == 1 { 0 } else { terms });
-            assert_eq!(scratch.inverse.len(), if count == 1 { 32 } else { count });
+            assert_eq!(scratch.inverse.len(), if count == 1 { 32 } else { 0 });
             assert_eq!(scratch.slater.len(), scratch.inverse.len());
             assert_eq!(scratch.ratio.len(), count);
             // With multiple outputs, 2^60 + 1 rounds to 2^60 before

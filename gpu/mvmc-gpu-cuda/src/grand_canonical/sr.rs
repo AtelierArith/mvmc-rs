@@ -229,7 +229,6 @@ impl Dense {
         let module = crate::load_module(exec, opt::KERNELS)?;
         let p = |x| exec.ptr(x).map(Arg::P);
         let np = Arg::I(n as i32);
-        let count = Arg::I(self.samples as i32);
         let flags = exec.upload_i32(
             &(0..n)
                 .map(|i| i32::from(mvmc_core::sr::component_is_optimized(data, i)))
@@ -256,66 +255,23 @@ impl Dense {
         unsafe {
             let len = exec.dpotrf_workspace(exec.ptr(&self.gram)?, n)?;
             let scratch = exec.alloc_f64(len)?;
-            exec.launch(
-                module.function("opt_variance")?,
-                (n.div_ceil(256) as u32, 1, 1),
-                256,
-                0,
-                &[
-                    p(&variance)?,
-                    p(&self.gram)?,
-                    p(&self.mean)?,
-                    np,
-                    count,
-                    total,
-                ],
-            )?;
-            exec.launch(
-                module.function("opt_cutoff")?,
-                (1, 1, 1),
-                1,
-                0,
-                &[
-                    p(&cutoff)?,
-                    p(&variance)?,
-                    p(&self.mean)?,
-                    p(&history)?,
-                    Arg::I(0),
-                    np,
-                    Arg::D(mp.dsr_opt_red_cut),
-                    Arg::I(1),
-                ],
-            )?;
+            opt::DirectSystem {
+                gram: &self.gram,
+                mean: &self.mean,
+                ho: &self.ho,
+                flags: &flags,
+                variance: &variance,
+                cutoff: &cutoff,
+                history: &history,
+                rhs: &rhs,
+                workspace: &scratch,
+                workspace_len: len,
+                info: &info,
+                dim: n,
+                samples: self.samples,
+            }
+            .enqueue(exec, &module, mp, total, opt::SrMode::GrandCanonical)?;
             let blocks = (n.div_ceil(128) as u32, 1, 1);
-            exec.launch(
-                module.function("opt_system")?,
-                blocks,
-                128,
-                0,
-                &[
-                    p(&self.gram)?,
-                    p(&rhs)?,
-                    p(&self.ho)?,
-                    p(&self.mean)?,
-                    p(&variance)?,
-                    p(&cutoff)?,
-                    p(&flags)?,
-                    np,
-                    count,
-                    Arg::D(mp.dsr_opt_sta_del),
-                    Arg::D(mp.dsr_opt_step_dt),
-                    total,
-                    Arg::I(1),
-                ],
-            )?;
-            exec.dpotrf_solve(
-                exec.ptr(&self.gram)?,
-                exec.ptr(&rhs)?,
-                n,
-                exec.ptr(&scratch)?,
-                len,
-                exec.ptr(&info)?,
-            )?;
             // A common Slater rescaling would change relative particle-sector weights.
             exec.launch(
                 module.function("opt_update")?,

@@ -1060,7 +1060,7 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
                 &format!("sample {sample}"),
             )?;
             if use_fsz && !all_complex {
-                sync_real_fsz_shadow(state);
+                sync_real_fsz_shadow(&mut state.slater_matrix);
             }
             PHYSCAL_GREEN_OBSERVER.with(|slot| {
                 let observer = slot.borrow().clone();
@@ -1714,7 +1714,7 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
         }
         let _sample_stats = sample_result?;
         if use_fsz && !all_complex {
-            sync_real_fsz_shadow(state);
+            sync_real_fsz_shadow(&mut state.slater_matrix);
         }
         timer.stop(3);
 
@@ -2393,7 +2393,12 @@ pub fn get_all_complex_flag(data: &ExpertModeData) -> Result<bool, String> {
     let declared = mvmc_expert_parsers::utils::parameter_init::all_complex_flag(data)
         .map_err(str::to_string)?;
     if !data.complex_flags.is_empty() {
-        return Ok(data.complex_flags.iter().any(|&flag| flag != 0));
+        let complex = data.complex_flags.iter().any(|&flag| flag != 0);
+        // GC accumulates complex moments even when the caller supplies mode flags.
+        if data.modpara.grand_canonical && !complex {
+            return Err("NGrandCanonical=1 requires complex variational parameters".into());
+        }
+        return Ok(complex);
     }
     Ok(declared)
 }
@@ -2572,19 +2577,16 @@ pub(crate) fn state_from_data(data: &ExpertModeData) -> Result<VmcOptimizationSt
 }
 
 /// Make real-FSZ sampling results visible to the shared observable kernels.
-fn sync_real_fsz_shadow(state: &mut VmcOptimizationState) {
+fn sync_real_fsz_shadow(matrix: &mut crate::state::SlaterMatrixData) {
     crate::threading::copy_real_to_complex(
-        state.slater_matrix.slater_elm.as_mut_slice(),
-        state.slater_matrix.slater_elm_real.as_slice(),
+        matrix.slater_elm.as_mut_slice(),
+        matrix.slater_elm_real.as_slice(),
     );
     crate::threading::copy_real_to_complex(
-        state.slater_matrix.inv_m.as_mut_slice(),
-        state.slater_matrix.inv_m_real.as_slice(),
+        matrix.inv_m.as_mut_slice(),
+        matrix.inv_m_real.as_slice(),
     );
-    crate::threading::copy_real_to_complex(
-        &mut state.slater_matrix.pf_m,
-        &state.slater_matrix.pf_m_real,
-    );
+    crate::threading::copy_real_to_complex(&mut matrix.pf_m, &matrix.pf_m_real);
 }
 
 #[cfg(test)]
@@ -2731,11 +2733,17 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
     // multiple pairs at that site would violate the Pauli principle.
     let skip_zero_placeholder = n_elec != 1 && data.backflow.is_none();
     let measure_rbm = !use_fsz && data.has_rbm_terms();
+    // Stage B passes the whole mutable state to its consumers. Keep independent
+    // snapshots for that borrow, reusing capacity across samples and chunks.
+    let (mut ele_cfg, mut ele_num, mut ele_spn, mut ele_proj_cnt) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut active = Vec::with_capacity(batch_size);
+    let mut slater_diff = vec![Complex64::ZERO; slater_len_stage_b];
     let mut calculate_samples = || {
         for chunk in samples.chunks(batch_size) {
             if pfaffian_batched {
                 // ---- stage A: one batched call per chunk ---------------------------------------
-                let mut active = Vec::with_capacity(chunk.len());
+                active.clear();
                 for (slot, &sample) in chunk.iter().enumerate() {
                     timer.start_diag(940, diag);
                     timer.start_diag(942, diag);
@@ -2810,13 +2818,13 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                         )
                         .err()
                     } else if use_fsz {
-                        let ele_spn = state.electron_config.ele_spn_slice(sample).to_vec();
+                        let spins = state.electron_config.ele_spn_slice(sample);
                         refresh_fsz_observation_matrix(
                             data,
-                            state,
+                            &mut state.slater_matrix,
                             all_complex,
                             ele_idx,
-                            &ele_spn,
+                            spins,
                             &pool,
                         )
                         .err()
@@ -2881,21 +2889,20 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                 timer.start_diag(940, diag);
                 timer.start_diag(942, diag);
                 let ele_idx = &batch.ele_idx[slot * n_size..(slot + 1) * n_size];
-                let ele_cfg = state.electron_config.ele_cfg_slice(sample).to_vec();
-                let ele_num = state.electron_config.ele_num_slice(sample).to_vec();
+                let saved = &mut state.electron_config;
+                saved.ele_cfg_slice(sample).clone_into(&mut ele_cfg);
+                saved.ele_num_slice(sample).clone_into(&mut ele_num);
                 if measure_rbm {
-                    state.electron_config.rbm_sample = Some(sample);
+                    saved.rbm_sample = Some(sample);
                 }
-                let ele_spn = if use_fsz {
-                    state.electron_config.ele_spn_slice(sample).to_vec()
-                } else {
-                    Vec::new()
-                };
-                let ele_proj_cnt = if n_proj > 0 {
-                    state.electron_config.ele_proj_cnt_slice(sample).to_vec()
-                } else {
-                    Vec::new()
-                };
+                if use_fsz {
+                    saved.ele_spn_slice(sample).clone_into(&mut ele_spn);
+                }
+                if n_proj > 0 {
+                    saved
+                        .ele_proj_cnt_slice(sample)
+                        .clone_into(&mut ele_proj_cnt);
+                }
                 timer.stop_diag(942, diag);
                 timer.stop_diag(940, diag);
                 timer.start_diag(940, diag);
@@ -3039,7 +3046,6 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                     continue;
                 }
                 timer.start(41);
-                let mut slater_diff_buf: Option<Vec<Complex64>> = None;
                 // The Slater derivative is computed here with the local energy and its
                 // block is stored below, at the same point in the sample order.
                 let e = {
@@ -3053,13 +3059,9 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                         ele_proj_cnt: &ele_proj_cnt,
                         ele_spn: &ele_spn,
                     };
-                    let out = measurement
-                        .measure_sample(&mut input, slater_len_stage_b, timer)
-                        .unwrap_or_else(|error| panic!("measurement stage failed: {error}"));
-                    if !out.slater_diff.is_empty() {
-                        slater_diff_buf = Some(out.slater_diff);
-                    }
-                    out.local_energy
+                    measurement
+                        .measure_into(&mut input, &mut slater_diff, timer)
+                        .unwrap_or_else(|error| panic!("measurement stage failed: {error}"))
                 };
                 timer.stop(41);
                 // backflow_vmc.c checks the parts independently. Overflow of
@@ -3348,10 +3350,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                         let slater_o =
                             &mut state.sr_opt.sr_opt_o[slater_offset..slater_offset + n_copy];
                         // Computed by the measurement stage with the local energy.
-                        let buffer = slater_diff_buf
-                            .take()
-                            .expect("the measurement stage returns the Slater derivative block");
-                        slater_o.copy_from_slice(&buffer);
+                        slater_o.copy_from_slice(&slater_diff);
                         timer.stop(42);
                     }
                     let n_opt = data.count_opt_trans_parameters();
@@ -3510,7 +3509,7 @@ fn swap_batch_tables(
 /// observable kernels consume them.
 pub(crate) fn refresh_fsz_observation_matrix(
     data: &ExpertModeData,
-    state: &mut VmcOptimizationState,
+    matrix: &mut crate::state::SlaterMatrixData,
     all_complex: bool,
     ele_idx: &[i64],
     ele_spn: &[i64],
@@ -3518,14 +3517,14 @@ pub(crate) fn refresh_fsz_observation_matrix(
 ) -> Result<(), crate::pfaffian::CalcMAllError> {
     let n_site = data.modpara.nsite.max(0) as usize;
     let n_elec = data.modpara.nelec.max(0) as usize;
-    let n_qp_full = state.slater_matrix.pf_m.len();
+    let n_qp_full = matrix.pf_m.len();
     if all_complex {
         crate::pfaffian::calc_m_all_fsz_complex(
             ele_idx,
             ele_spn,
-            &state.slater_matrix.slater_elm,
-            &mut state.slater_matrix.inv_m,
-            &mut state.slater_matrix.pf_m,
+            &matrix.slater_elm,
+            &mut matrix.inv_m,
+            &mut matrix.pf_m,
             0,
             n_qp_full,
             n_site,
@@ -3534,16 +3533,9 @@ pub(crate) fn refresh_fsz_observation_matrix(
         )
     } else {
         crate::pfaffian::calc_m_all_fsz_real(
-            ele_idx,
-            ele_spn,
-            &mut state.slater_matrix,
-            0,
-            n_qp_full,
-            n_site,
-            n_elec,
-            pool,
+            ele_idx, ele_spn, matrix, 0, n_qp_full, n_site, n_elec, pool,
         )?;
-        sync_real_fsz_shadow(state);
+        sync_real_fsz_shadow(matrix);
         Ok(())
     }
 }

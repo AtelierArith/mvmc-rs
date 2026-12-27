@@ -195,7 +195,7 @@ fn sampler_and_measurement_exchange_padded_planes_without_reordering() {
         tables.inv_m_real.set_pad_slot(qp, -2.5);
         tables.pf_m_real[qp] = f64::from_bits(bits);
     }
-    sync_real_fsz_shadow(&mut state);
+    sync_real_fsz_shadow(&mut state.slater_matrix);
     for slot in [1, 0, 1] {
         for complex in [false, true] {
             swap_batch_tables(
@@ -240,7 +240,7 @@ fn real_fsz_shadow_copies_inverse_pads_and_preserves_unmatched_tail() {
     state.slater_matrix.pf_m_real.fill(5.0);
     let tail = Complex64::new(7.0, -9.0);
     state.slater_matrix.pf_m.push(tail);
-    sync_real_fsz_shadow(&mut state);
+    sync_real_fsz_shadow(&mut state.slater_matrix);
     assert!(state
         .slater_matrix
         .inv_m
@@ -266,7 +266,15 @@ fn real_fsz_observation_refresh_populates_real_shadow() {
         .slater_elm
         .set(0, 3, 0, Complex64::new(-1.0, 0.0));
     let pool = ThreadedPfaPackWorkspace::new(2, 1);
-    refresh_fsz_observation_matrix(&data, &mut state, false, &[0, 1], &[0, 1], &pool).unwrap();
+    refresh_fsz_observation_matrix(
+        &data,
+        &mut state.slater_matrix,
+        false,
+        &[0, 1],
+        &[0, 1],
+        &pool,
+    )
+    .unwrap();
     assert_ne!(state.slater_matrix.pf_m_real[0], 0.0);
     assert_eq!(state.slater_matrix.pf_m[0].im, 0.0);
     assert_eq!(
@@ -601,6 +609,21 @@ fn loaded_signed_cancellation_reaches_state_and_explicit_override_remains_distin
         .sr_opt
         .sr_opt_oo_real
         .is_empty());
+}
+
+#[test]
+fn gc_rejects_real_override_before_allocating_sr_buffers() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/gc_811/s1/namelist_opt.def");
+    let mut data = parse_expert_mode_files(path).unwrap();
+    crate::validation::validate_para_opt(&data).unwrap();
+    data.complex_flags = vec![0];
+    let error = crate::validation::validate_para_opt(&data).unwrap_err();
+    assert!(
+        error.contains("NGrandCanonical=1 requires complex"),
+        "{error}"
+    );
+    assert!(state_from_data(&data).is_err());
 }
 
 #[test]

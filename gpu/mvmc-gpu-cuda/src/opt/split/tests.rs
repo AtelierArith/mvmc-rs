@@ -741,7 +741,7 @@ fn single(path: &Path, cfg: &OptConfig) -> (OptResult, Vec<f64>, f64) {
         state.tensor_products(&mut engine).unwrap();
         parameters = with_raw_exec(&mut engine, "split.opt.reference.update", |exec| {
             let module = crate::load_module(exec, KERNELS)?;
-            state.finish_direct(exec, &module, step)?;
+            state.finish_step(exec, &module, step)?;
             download::<f64>(exec, &state.buffers.parameters, state.model.np)
         })
         .unwrap();
@@ -1230,7 +1230,7 @@ fn two_gpu_pair_refactor_trajectory() {
             s.tensor_products(&mut engine).unwrap();
             with_raw_exec(&mut engine, "test.pair.update", |exec| {
                 let module = crate::load_module(exec, KERNELS)?;
-                s.finish_direct(exec, &module, step)
+                s.finish_step(exec, &module, step)
             })
             .unwrap();
         }

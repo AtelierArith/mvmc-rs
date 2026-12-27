@@ -350,7 +350,7 @@ fn replay(
     } else {
         with_raw_exec(&mut engine, "split.single.solve", |exec| {
             let module = crate::load_module(exec, KERNELS)?;
-            worker.live.finish_direct(exec, &module, 0)
+            worker.live.finish_step(exec, &module, 0)
         })
         .unwrap();
     }

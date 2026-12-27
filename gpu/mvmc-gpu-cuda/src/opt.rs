@@ -10,6 +10,8 @@ mod antiperiodic_tests;
 #[cfg(test)]
 mod backflow_tests;
 mod cg;
+mod direct;
+pub(crate) use direct::{DirectSystem, SrMode};
 #[cfg(test)]
 mod cg_tests;
 #[cfg(test)]
@@ -1809,90 +1811,44 @@ impl State {
         step: usize,
     ) -> tenferro_tensor::Result<()> {
         let b = &self.buffers;
-        let np = self.model.sr_dimension();
-        let w = self.samples;
-        let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
-        let mp = &self.model.data.modpara;
         let [_, total] = self.sample_weight_args(exec)?;
-        // SAFETY: Gram, workspace and SR vectors were allocated for np parameters.
+        let system = DirectSystem {
+            gram: &b.gram,
+            mean: &b.mean,
+            variance: &b.variance,
+            cutoff: &b.cutoff,
+            history: &b.history,
+            rhs: &b.rhs,
+            ho: &b.ho,
+            flags: &b.flags,
+            workspace: &b.workspace,
+            info: &b.info,
+            workspace_len: b.workspace_len,
+            dim: self.model.sr_dimension(),
+            samples: self.samples,
+        };
+        // SAFETY: State allocated all spans and the per-step history for this model.
         unsafe {
-            exec.launch(
-                module.function("opt_variance")?,
-                (np.div_ceil(256) as u32, 1, 1),
-                256,
-                0,
-                &[
-                    p(&b.variance)?,
-                    p(&b.gram)?,
-                    p(&b.mean)?,
-                    i(np),
-                    i(w),
-                    total,
-                ],
-            )?;
-            exec.launch(
-                module.function("opt_cutoff")?,
-                (1, 1, 1),
-                1,
-                0,
-                &[
-                    p(&b.cutoff)?,
-                    p(&b.variance)?,
-                    p(&b.mean)?,
-                    p(&b.history)?,
-                    i(step),
-                    i(np),
-                    Arg::D(mp.dsr_opt_red_cut),
-                    Arg::I(0),
-                ],
-            )?;
-            exec.launch(
-                module.function("opt_system")?,
-                (np.div_ceil(128) as u32, 1, 1),
-                128,
-                0,
-                &[
-                    p(&b.gram)?,
-                    p(&b.rhs)?,
-                    p(&b.ho)?,
-                    p(&b.mean)?,
-                    p(&b.variance)?,
-                    p(&b.cutoff)?,
-                    p(&b.flags)?,
-                    i(np),
-                    i(w),
-                    Arg::D(mp.dsr_opt_sta_del),
-                    Arg::D(mp.dsr_opt_step_dt),
-                    total,
-                    Arg::I(0),
-                ],
-            )?;
-            exec.dpotrf_solve(
-                exec.ptr(&b.gram)?,
-                exec.ptr(&b.rhs)?,
-                np,
-                exec.ptr(&b.workspace)?,
-                b.workspace_len,
-                exec.ptr(&b.info)?,
-            )?;
+            system.enqueue(
+                exec,
+                module,
+                &self.model.data.modpara,
+                total,
+                SrMode::Opt(step),
+            )
         }
-        Ok(())
     }
 
+    // Stage fixtures begin with observed rows, before any product submission.
+    #[cfg(test)]
     fn update(
         &self,
         exec: &RawExec<'_, '_>,
         module: &RawModule,
         step: usize,
     ) -> tenferro_tensor::Result<()> {
-        if self.buffers.cg.is_some() {
-            self.solve_cg(exec, module, step)?;
-        } else {
-            self.direct_means(exec, module)?;
-            self.direct_raw_products(exec)?;
-            self.solve_direct(exec, module, step)?;
-        }
-        self.apply_update(exec, module)
+        self.prepare_update(exec, module)?;
+        self.solve_and_update(exec, module, step, false)
     }
 
     fn apply_update(
@@ -2031,6 +1987,31 @@ impl State {
         Ok(())
     }
 
+    fn prepare_update(
+        &self,
+        exec: &RawExec<'_, '_>,
+        module: &RawModule,
+    ) -> tenferro_tensor::Result<()> {
+        if self.buffers.cg.is_none() {
+            self.direct_means(exec, module)?;
+        }
+        Ok(())
+    }
+
+    fn observe_step(
+        &mut self,
+        exec: &RawExec<'_, '_>,
+        module: &RawModule,
+        step: usize,
+    ) -> tenferro_tensor::Result<()> {
+        if step == 0 {
+            self.resident.enqueue_random(exec, self.warmup)?;
+        }
+        self.sample_step(exec, module)?;
+        self.capture_energy(exec, module, step)?;
+        self.prepare_update(exec, module)
+    }
+
     fn run<B: Engine + ?Sized>(&mut self, backend: &mut B) -> Result<(), String> {
         if self.tenferro_products {
             return self
@@ -2041,12 +2022,9 @@ impl State {
         // host reads, transfers, or per-step stream synchronization.
         with_raw_exec(backend, "mvmc.opt.run", |exec| {
             let module = crate::load_module(exec, KERNELS)?;
-            self.resident.enqueue_random(exec, self.warmup)?;
             for step in 0..self.steps {
-                self.sample_step(exec, &module)?;
-                self.capture_energy(exec, &module, step)?;
-                self.update(exec, &module, step)?;
-                self.record_restart(exec, &module, step)?;
+                self.observe_step(exec, &module, step)?;
+                self.finish_step(exec, &module, step)?;
             }
             Ok(())
         })
@@ -2069,18 +2047,32 @@ impl State {
         Ok(())
     }
 
-    fn finish_direct(
+    fn finish_step(
         &self,
         exec: &RawExec<'_, '_>,
         module: &RawModule,
         step: usize,
     ) -> tenferro_tensor::Result<()> {
-        if !self.tenferro_products {
-            self.direct_raw_products(exec)?;
-        }
-        self.solve_direct(exec, module, step)?;
-        self.apply_update(exec, module)?;
+        self.solve_and_update(exec, module, step, self.tenferro_products)?;
         self.record_restart(exec, module, step)
+    }
+
+    fn solve_and_update(
+        &self,
+        exec: &RawExec<'_, '_>,
+        module: &RawModule,
+        step: usize,
+        products_ready: bool,
+    ) -> tenferro_tensor::Result<()> {
+        if self.buffers.cg.is_some() {
+            self.solve_cg(exec, module, step)?;
+        } else {
+            if !products_ready {
+                self.direct_raw_products(exec)?;
+            }
+            self.solve_direct(exec, module, step)?;
+        }
+        self.apply_update(exec, module)
     }
 
     fn run_with_tensor_products<B: Engine + ?Sized>(
@@ -2094,12 +2086,7 @@ impl State {
                 unsafe {
                     enqueue_raw_exec(backend, "mvmc.opt.observe", |exec| {
                         let module = crate::load_module(exec, KERNELS)?;
-                        if step == 0 {
-                            self.resident.enqueue_random(exec, self.warmup)?;
-                        }
-                        self.sample_step(exec, &module)?;
-                        self.capture_energy(exec, &module, step)?;
-                        self.direct_means(exec, &module)
+                        self.observe_step(exec, &module, step)
                     })?;
                 }
                 self.tensor_products(backend)?;
@@ -2107,7 +2094,7 @@ impl State {
                 unsafe {
                     enqueue_raw_exec(backend, "mvmc.opt.update", |exec| {
                         let module = crate::load_module(exec, KERNELS)?;
-                        self.finish_direct(exec, &module, step)
+                        self.finish_step(exec, &module, step)
                     })?;
                 }
             }
