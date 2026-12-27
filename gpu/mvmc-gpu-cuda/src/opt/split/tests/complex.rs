@@ -130,7 +130,7 @@ pub(super) fn reference(path: &Path, cfg: &OptConfig) -> (OptResult, Vec<f64>, [
         state.tensor_products(&mut engine).unwrap();
         let params = with_raw_exec(&mut engine, "split.complex.post_gauge", |exec| {
             let module = crate::load_module(exec, KERNELS)?;
-            state.finish_direct(exec, &module, step)?;
+            state.finish_step(exec, &module, step)?;
             download::<f64>(exec, &state.buffers.parameters, lanes * state.model.np)
         })
         .unwrap();
