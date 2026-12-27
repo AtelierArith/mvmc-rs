@@ -111,11 +111,14 @@ unchanged, but one `vzeroupper` after the local energy restored 1.0 s: a tenferr
 with the upper halves of the AVX registers in use, and the following non-VEX SSE code (the
 whole crate is baseline x86_64) pays for merging into that state.
 
-[`mwe/`](mwe) reproduces it with tenferro alone (`cargo run --release` in `mwe/`, pinned with
-`taskset`). It times an SSE loop after each operation, with and without a `vzeroupper` in
-between. Of `dot_general` with batch axes, broadcast `mul`, `neg` and a matrix-vector
-`dot_general`, only the matrix-vector `dot_general` leaves the state behind. The SSE loop after
-it takes 3.27 ms, against 1.10 ms with the `vzeroupper` (AMD Ryzen 9 9955HX, AVX-512).
+The standalone [`mwe/`](mwe) now pins tenferro 0.17.0. On Linux x86_64 with AVX, run
+`taskset -c 0 cargo run --release --locked` in `mwe/` (choose an available CPU). It times an
+SSE loop after each operation, with and without a `vzeroupper` in between.
+
+The original measurements below used tenferro 0.13.0 (commit `9077e3af` of mvmc-rs).
+Of `dot_general` with batch axes, broadcast `mul`, `neg` and a matrix-vector
+`dot_general`, only the matrix-vector `dot_general` left the state behind. The SSE loop after
+it took 3.27 ms, against 1.10 ms with the `vzeroupper` (AMD Ryzen 9 9955HX, AVX-512).
 
 Built with `RUSTFLAGS="-C target-feature=+avx,+avx2,+fma"`, the same program shows no slowdown
 (1.12 ms in every row), which fits the explanation that the cost comes from non-VEX SSE
