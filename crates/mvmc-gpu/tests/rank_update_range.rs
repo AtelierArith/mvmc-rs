@@ -53,7 +53,7 @@ fn check<T: TestScalar + Into<C>>(n: usize) {
             col[j..].fill(T::from_pair(f64::NAN, f64::NAN));
         }
     }
-    for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+    for &backend in Backend::AVAILABLE {
         let count = cases.len();
         let batch = pfaffian_inverse_batched(&backend, &planes, n, count / 2 + 1, 2).unwrap();
         for (q, (ring, original)) in cases.iter().enumerate() {
@@ -99,7 +99,7 @@ fn a_separate_tiny_row_preserves_the_one_sided_update_and_separator() {
                 .iter()
                 .map(|z| T::from_pair(z.re, z.im))
                 .collect();
-            for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+            for &backend in Backend::AVAILABLE {
                 let batch = pfaffian_inverse_batched(&backend, &a, n, 1, 1).unwrap();
                 if let Some(row) = separator {
                     assert_eq!(batch.status[0], PlaneStatus::ZeroPivot { row });
@@ -120,7 +120,7 @@ fn keep_the_first_solve_when_scaling_loses_a_cofactor() {
     fn verify<T: TestScalar + Into<C>>(phase: C) {
         raised::cases(6, phase, |a, i, j, want| {
             let input: Vec<T> = a.iter().map(|z| T::from_pair(z.re, z.im)).collect();
-            for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+            for &backend in Backend::AVAILABLE {
                 let batch = pfaffian_inverse_batched(&backend, &input, 6, 1, 1).unwrap();
                 assert_eq!(batch.status[0], PlaneStatus::Ok);
                 for got in [batch.inv[i + 6 * j], -batch.inv[j + 6 * i]] {
@@ -160,7 +160,7 @@ fn keep_the_binary_scale_until_both_inverse_triangles_are_complete() {
                     a[perm[i] + 6 * perm[j]] = matrix[i + 6 * j];
                 }
             }
-            for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+            for &backend in Backend::AVAILABLE {
                 let batch = pfaffian_inverse_batched(&backend, &a, 6, 1, 1).unwrap();
                 assert_eq!(batch.status[0], PlaneStatus::Ok);
                 ring.check(&matrix, batch.pf[0] * sign, |i, j| {
@@ -190,7 +190,7 @@ fn replay_a_rounded_quotient_before_an_adjacent_pivot_amplifies_it() {
                     col[j..].fill(T::from_pair(f64::NAN, f64::NAN));
                 }
             }
-            for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+            for &backend in Backend::AVAILABLE {
                 let batch = pfaffian_inverse_batched(&backend, &planes, n, 2, 1).unwrap();
                 assert_eq!(batch.status, [PlaneStatus::Ok; 2]);
                 for (q, plane) in pair.iter().enumerate() {
@@ -223,7 +223,7 @@ fn retain_the_first_separator_on_exact_cancellation() {
             0.,
         ),
     ];
-    for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+    for &backend in Backend::AVAILABLE {
         let batch =
             pfaffian_inverse_batched(&backend, planes.as_flattened(), 8, planes.len(), 1).unwrap();
         assert_eq!(
@@ -300,7 +300,7 @@ fn reorder_a_pivot_path_without_changing_the_pfaffian_sign_or_a_successful_statu
                     input[i + 8 * j] = T::from_pair(v.re, v.im);
                 }
             }
-            for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+            for &backend in Backend::AVAILABLE {
                 let batch = pfaffian_inverse_batched(&backend, &input, 8, 1, 1).unwrap();
                 assert_eq!(batch.status, [PlaneStatus::Ok]);
                 let close = |got: C, want: C| {
@@ -337,7 +337,7 @@ fn a_retry_preserves_the_cofactor_when_the_tail_crosses_the_pivot_or_changes_ord
         ([1, 0, 3, 2, 4, 5, 6, 7], 2_f64.powi(-240), 2_f64.powi(-960)),
     ] {
         let a = permuted_tail(perm, [h, f, t, z], t, 0.);
-        for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+        for &backend in Backend::AVAILABLE {
             let batch = pfaffian_inverse_batched(&backend, &a, 8, 1, 1).unwrap();
             assert_eq!(batch.status, [PlaneStatus::Ok]);
             let (i, j) = (perm[1], perm[2]);
@@ -401,7 +401,7 @@ fn two_more_path_vertices_preserve_success_and_exact_separators() {
         } else {
             put(edge + 1, start + s[0]);
         }
-        for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+        for &backend in Backend::AVAILABLE {
             let batch = pfaffian_inverse_batched(&backend, &input, 10, 1, 1).unwrap();
             let Some(sign) = sign else {
                 assert_eq!(batch.status, [PlaneStatus::ZeroPivot { row: 2 }]);

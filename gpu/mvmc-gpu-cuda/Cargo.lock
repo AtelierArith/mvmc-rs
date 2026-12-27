@@ -528,9 +528,6 @@ version = "0.0.0"
 dependencies = [
  "num-complex",
  "pfapack",
- "tenferro-cpu",
- "tenferro-linalg",
- "tenferro-runtime",
  "tenferro-tensor",
  "thiserror 1.0.69",
 ]
