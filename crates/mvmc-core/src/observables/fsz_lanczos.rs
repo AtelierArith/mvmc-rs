@@ -101,7 +101,12 @@ impl NodalContext<'_> {
                     .map(|_| ())
                 } else {
                     crate::run::refresh_fsz_observation_matrix(
-                        data, &mut work, complex, &idx, &spn, &pool,
+                        data,
+                        &mut work.slater_matrix,
+                        complex,
+                        &idx,
+                        &spn,
+                        &pool,
                     )
                 };
                 if rebuilt.is_err() {
