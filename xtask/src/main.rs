@@ -2265,7 +2265,10 @@ fn read_rust_physcal_energy_per_site(out_root: &Path, namelist: &Path) -> Option
     let row = text.lines().rfind(|line| !line.trim().is_empty())?;
     let etot = row.split_whitespace().next()?.parse::<f64>().ok()?;
     let nsite = modpara_nsite(namelist)?;
-    (nsite != 0).then(|| etot / nsite as f64)
+    if nsite == 0 {
+        return None;
+    }
+    Some(etot / nsite as f64)
 }
 
 fn run_julia_physcal_hubbard(
