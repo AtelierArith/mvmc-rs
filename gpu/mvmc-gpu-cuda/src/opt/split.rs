@@ -212,7 +212,7 @@ impl Worker {
         with_raw_exec(engine, "mvmc.opt.split.update", |exec| {
             if self.rank == 0 {
                 let module = crate::load_module(exec, KERNELS)?;
-                self.live.finish_direct(exec, &module, step)?;
+                self.live.finish_step(exec, &module, step)?;
             }
             self.broadcast.send(exec, &self.live, parameters)
         })
