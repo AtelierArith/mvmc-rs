@@ -260,114 +260,6 @@ impl std::fmt::Debug for DeviceBuffer {
     }
 }
 
-#[cfg(test)]
-mod buffer_tests {
-    use super::*;
-
-    #[test]
-    fn raw_lengths_exclude_padding_and_sentinels() {
-        // Host tensors exercise the same consuming constructors without CUDA.
-        let words = TypedTensor::from_vec_col_major(vec![2], vec![0_i32; 2]).unwrap();
-        let bytes = DeviceBuffer::bytes(words, 5);
-        assert_eq!(bytes.byte_len(), 5);
-        assert_eq!(bytes.len(), 1);
-        assert_eq!(bytes.storage.as_typed::<i32>().unwrap().shape(), &[2]);
-        let sentinel = TypedTensor::from_vec_col_major(vec![1], vec![0_f32]).unwrap();
-        let sentinel = DeviceBuffer::vector(sentinel, 0);
-        assert!(sentinel.is_empty());
-        assert_eq!(sentinel.storage.as_typed::<f32>().unwrap().shape(), &[1]);
-        for mut buffer in [bytes, sentinel] {
-            assert!(buffer.f64_tensor().is_err());
-            assert!(buffer.f64_tensor_mut().is_err());
-        }
-    }
-
-    #[test]
-    fn full_f64_results_check_logical_and_physical_extents_before_transfer() {
-        let storage = || TypedTensor::from_vec_col_major(vec![2], vec![1.0_f64, 2.0]).unwrap();
-        let exact = DeviceBuffer::vector(storage(), 16);
-        assert_eq!(exact.full::<f64>(2, DOWNLOAD_F64).unwrap().shape(), &[2]);
-        assert!(exact.f64_tensor().is_err());
-        for len in [0, 1, 3, usize::MAX] {
-            assert!(exact.full::<f64>(len, DOWNLOAD_F64).is_err());
-        }
-        let padded = DeviceBuffer::vector(storage(), 8);
-        assert!(padded.full::<f64>(1, DOWNLOAD_F64).is_err());
-        assert!(padded.full::<f64>(2, DOWNLOAD_F64).is_err());
-        let sentinel = DeviceBuffer::vector(
-            TypedTensor::from_vec_col_major([1], vec![0_f64]).unwrap(),
-            0,
-        );
-        assert!(sentinel.full::<f64>(0, DOWNLOAD_F64).is_err());
-        assert!(sentinel.full::<f64>(1, DOWNLOAD_F64).is_err());
-        let empty = DeviceBuffer::shaped_f64(TypedTensor::from_vec_col_major([0], vec![]).unwrap());
-        assert!(empty.full::<f64>(0, DOWNLOAD_F64).is_err());
-        let other = DeviceBuffer::vector(
-            TypedTensor::from_vec_col_major([2], vec![0_f32; 2]).unwrap(),
-            8,
-        );
-        assert!(other.full::<f64>(1, DOWNLOAD_F64).is_err());
-    }
-
-    fn check_word_vector<T: TensorScalar>(op: &'static str, values: [T; 2], other: DeviceBuffer) {
-        let vector = || TypedTensor::from_vec_col_major([2], values.to_vec()).unwrap();
-        let exact = DeviceBuffer::vector(vector(), 8);
-        assert_eq!(exact.full::<T>(2, op).unwrap().shape(), &[2]);
-        for len in [0, 1, 3, usize::MAX] {
-            assert!(exact.full::<T>(len, op).is_err());
-        }
-        let words = || TypedTensor::from_vec_col_major([2], vec![0_i32; 2]).unwrap();
-        let sentinel = TypedTensor::from_vec_col_major([1], vec![values[0]]).unwrap();
-        for buffer in [
-            DeviceBuffer::bytes(words(), 8),
-            DeviceBuffer::bytes(words(), 5),
-            DeviceBuffer::vector(vector(), 4),
-            DeviceBuffer::vector(sentinel, 0),
-            other,
-        ] {
-            for len in [0, 1, 2] {
-                assert!(buffer.full::<T>(len, op).is_err());
-            }
-        }
-    }
-
-    #[test]
-    fn full_f32_and_i32_results_require_complete_typed_values_even_for_word_aligned_bytes() {
-        let words = [i32::MIN, i32::MAX];
-        let floats = [-0.5_f32, 1.25];
-        let ints = TypedTensor::from_vec_col_major([2], words.to_vec()).unwrap();
-        let reals = TypedTensor::from_vec_col_major([2], floats.to_vec()).unwrap();
-        check_word_vector(DOWNLOAD_F32, floats, DeviceBuffer::vector(ints, 8));
-        check_word_vector(DOWNLOAD_I32, words, DeviceBuffer::vector(reals, 8));
-    }
-
-    #[test]
-    fn only_explicit_shapes_are_contraction_operands() {
-        let vector = || TypedTensor::from_vec_col_major(vec![1], vec![0_f64]).unwrap();
-        for bytes in [0, size_of::<f64>()] {
-            let mut raw = DeviceBuffer::vector(vector(), bytes);
-            assert_eq!(raw.byte_len(), bytes);
-            assert!(raw.f64_tensor().is_err());
-            assert!(raw.f64_tensor_mut().is_err());
-        }
-        let mut shaped = DeviceBuffer::shaped_f64(vector());
-        assert_eq!(shaped.f64_tensor().unwrap().shape(), &[1]);
-        assert_eq!(shaped.f64_tensor_mut().unwrap().shape(), &[1]);
-        let data = vec![0_f64; 6];
-        let original = data.as_ptr();
-        let matrix = TypedTensor::from_vec_col_major(vec![2, 3], data).unwrap();
-        let shaped = DeviceBuffer::shaped_f64(matrix);
-        assert_eq!(shaped.byte_len(), 6 * size_of::<f64>());
-        assert_eq!(
-            shaped.full::<f64>(6, DOWNLOAD_F64).unwrap().shape(),
-            &[2, 3]
-        );
-        let tensor = shaped.f64_tensor().unwrap();
-        assert_eq!(tensor.shape(), &[2, 3]);
-        assert_eq!(tensor.as_slice::<f64>().unwrap().as_ptr(), original);
-    }
-}
-
 // The engine can migrate to another worker. Retain the runtime itself
 // because its stream and context must still exist when the engine drops
 // its vendor resources or explicitly clears them.
@@ -851,4 +743,112 @@ where
         })
     })
     .ok_or_else(|| backend(label, "CUDA execution session required"))?
+}
+
+#[cfg(test)]
+mod buffer_tests {
+    use super::*;
+
+    #[test]
+    fn raw_lengths_exclude_padding_and_sentinels() {
+        // Host tensors exercise the same consuming constructors without CUDA.
+        let words = TypedTensor::from_vec_col_major(vec![2], vec![0_i32; 2]).unwrap();
+        let bytes = DeviceBuffer::bytes(words, 5);
+        assert_eq!(bytes.byte_len(), 5);
+        assert_eq!(bytes.len(), 1);
+        assert_eq!(bytes.storage.as_typed::<i32>().unwrap().shape(), &[2]);
+        let sentinel = TypedTensor::from_vec_col_major(vec![1], vec![0_f32]).unwrap();
+        let sentinel = DeviceBuffer::vector(sentinel, 0);
+        assert!(sentinel.is_empty());
+        assert_eq!(sentinel.storage.as_typed::<f32>().unwrap().shape(), &[1]);
+        for mut buffer in [bytes, sentinel] {
+            assert!(buffer.f64_tensor().is_err());
+            assert!(buffer.f64_tensor_mut().is_err());
+        }
+    }
+
+    #[test]
+    fn full_f64_results_check_logical_and_physical_extents_before_transfer() {
+        let storage = || TypedTensor::from_vec_col_major(vec![2], vec![1.0_f64, 2.0]).unwrap();
+        let exact = DeviceBuffer::vector(storage(), 16);
+        assert_eq!(exact.full::<f64>(2, DOWNLOAD_F64).unwrap().shape(), &[2]);
+        assert!(exact.f64_tensor().is_err());
+        for len in [0, 1, 3, usize::MAX] {
+            assert!(exact.full::<f64>(len, DOWNLOAD_F64).is_err());
+        }
+        let padded = DeviceBuffer::vector(storage(), 8);
+        assert!(padded.full::<f64>(1, DOWNLOAD_F64).is_err());
+        assert!(padded.full::<f64>(2, DOWNLOAD_F64).is_err());
+        let sentinel = DeviceBuffer::vector(
+            TypedTensor::from_vec_col_major([1], vec![0_f64]).unwrap(),
+            0,
+        );
+        assert!(sentinel.full::<f64>(0, DOWNLOAD_F64).is_err());
+        assert!(sentinel.full::<f64>(1, DOWNLOAD_F64).is_err());
+        let empty = DeviceBuffer::shaped_f64(TypedTensor::from_vec_col_major([0], vec![]).unwrap());
+        assert!(empty.full::<f64>(0, DOWNLOAD_F64).is_err());
+        let other = DeviceBuffer::vector(
+            TypedTensor::from_vec_col_major([2], vec![0_f32; 2]).unwrap(),
+            8,
+        );
+        assert!(other.full::<f64>(1, DOWNLOAD_F64).is_err());
+    }
+
+    fn check_word_vector<T: TensorScalar>(op: &'static str, values: [T; 2], other: DeviceBuffer) {
+        let vector = || TypedTensor::from_vec_col_major([2], values.to_vec()).unwrap();
+        let exact = DeviceBuffer::vector(vector(), 8);
+        assert_eq!(exact.full::<T>(2, op).unwrap().shape(), &[2]);
+        for len in [0, 1, 3, usize::MAX] {
+            assert!(exact.full::<T>(len, op).is_err());
+        }
+        let words = || TypedTensor::from_vec_col_major([2], vec![0_i32; 2]).unwrap();
+        let sentinel = TypedTensor::from_vec_col_major([1], vec![values[0]]).unwrap();
+        for buffer in [
+            DeviceBuffer::bytes(words(), 8),
+            DeviceBuffer::bytes(words(), 5),
+            DeviceBuffer::vector(vector(), 4),
+            DeviceBuffer::vector(sentinel, 0),
+            other,
+        ] {
+            for len in [0, 1, 2] {
+                assert!(buffer.full::<T>(len, op).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn full_f32_and_i32_results_require_complete_typed_values_even_for_word_aligned_bytes() {
+        let words = [i32::MIN, i32::MAX];
+        let floats = [-0.5_f32, 1.25];
+        let ints = TypedTensor::from_vec_col_major([2], words.to_vec()).unwrap();
+        let reals = TypedTensor::from_vec_col_major([2], floats.to_vec()).unwrap();
+        check_word_vector(DOWNLOAD_F32, floats, DeviceBuffer::vector(ints, 8));
+        check_word_vector(DOWNLOAD_I32, words, DeviceBuffer::vector(reals, 8));
+    }
+
+    #[test]
+    fn only_explicit_shapes_are_contraction_operands() {
+        let vector = || TypedTensor::from_vec_col_major(vec![1], vec![0_f64]).unwrap();
+        for bytes in [0, size_of::<f64>()] {
+            let mut raw = DeviceBuffer::vector(vector(), bytes);
+            assert_eq!(raw.byte_len(), bytes);
+            assert!(raw.f64_tensor().is_err());
+            assert!(raw.f64_tensor_mut().is_err());
+        }
+        let mut shaped = DeviceBuffer::shaped_f64(vector());
+        assert_eq!(shaped.f64_tensor().unwrap().shape(), &[1]);
+        assert_eq!(shaped.f64_tensor_mut().unwrap().shape(), &[1]);
+        let data = vec![0_f64; 6];
+        let original = data.as_ptr();
+        let matrix = TypedTensor::from_vec_col_major(vec![2, 3], data).unwrap();
+        let shaped = DeviceBuffer::shaped_f64(matrix);
+        assert_eq!(shaped.byte_len(), 6 * size_of::<f64>());
+        assert_eq!(
+            shaped.full::<f64>(6, DOWNLOAD_F64).unwrap().shape(),
+            &[2, 3]
+        );
+        let tensor = shaped.f64_tensor().unwrap();
+        assert_eq!(tensor.shape(), &[2, 3]);
+        assert_eq!(tensor.as_slice::<f64>().unwrap().as_ptr(), original);
+    }
 }
