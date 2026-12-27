@@ -188,8 +188,8 @@ pub fn run(namelist: &Path, options: &UhfOptions) -> Result<UhfReport, UhfError>
         energy: state.energy,
         num: state.num,
         rest: state.rest,
+        eigen_values: state.eigen_values().to_vec(),
         green: state.g,
-        eigen_values: state.eigen_values,
         definition: def,
     })
 }
