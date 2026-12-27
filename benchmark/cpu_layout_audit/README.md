@@ -2,7 +2,8 @@
 
 Linux x86_64, Intel Xeon E5-2699 v3, Rust 1.101.0 release, tenferro 0.17
 serial CPU engine, no external BLAS or Julia process. Measurements on a shared
-host at 48e13b55. The optional patch exposes both private routes in local
+host at local revision 48e13b55. Both probed source files match 0ab00755
+from #1561. The optional patch exposes both private routes in local
 test builds. Run in a clean checkout from the repository root.
 
 ```sh
