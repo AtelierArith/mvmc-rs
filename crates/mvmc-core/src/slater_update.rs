@@ -44,37 +44,36 @@ pub fn update_slater_elm(data: &mut ExpertModeData, state: &mut VmcOptimizationS
         return;
     }
 
-    let mut slater = vec![Complex64::new(0.0, 0.0); n_orb];
-    for (idx, &value) in data.slater_params.iter().take(n_orb).enumerate() {
-        // C's UpdateSlaterElm_fcmp reads the declared coefficient directly;
-        // it does not apply Julia's historical 1e-14 amplitude cutoff.
-        slater[idx] = value;
-    }
+    // Borrow complete inputs. Short inputs keep the historical zero padding.
+    let slater = match data.slater_params.get(..n_orb) {
+        Some(params) => Cow::Borrowed(params),
+        None => {
+            let mut padded = data.slater_params.clone();
+            padded.resize(n_orb, Complex64::ZERO);
+            Cow::Owned(padded)
+        }
+    };
 
     let n_site2 = state.slater_matrix.slater_elm.n_site2();
     let plane_len = n_site2 * n_site2;
+    let translations = translated_sites(data, n_site, n_mp_trans, n_qp_opt_trans);
     // C slater.c `omp parallel for` over the QP planes (one producer per plane).
     crate::threading::for_each_chunk_mut(
         &mut state.slater_matrix.slater_elm.as_mut_slice()[..n_qp_full * plane_len],
         plane_len,
         crate::threading::scaled_cost_ns(n_site, 5 * n_site2 * n_site2),
         |qp, plane| {
-            let n_qp_fix = n_sp_gauss_leg * n_mp_trans;
-            let rem = qp % n_qp_fix;
-            let mpidx = rem / n_sp_gauss_leg;
+            let start = (qp / n_sp_gauss_leg) * n_site;
+            let sites = &translations[start..start + n_site];
             let spidx = qp % n_sp_gauss_leg;
             let cs = weights.spgl_cos_sin[spidx];
             let cc = weights.spgl_cos_cos[spidx];
             let ss = weights.spgl_sin_sin[spidx];
-            let optidx = qp / n_qp_fix;
-
-            for ri in 0..n_site {
-                let (tri, sgni) = crate::qp::translated_site(data, ri, optidx, mpidx, true);
+            for (ri, &(tri, sgni)) in sites.iter().enumerate() {
                 if tri >= n_site {
                     continue;
                 }
-                for rj in 0..n_site {
-                    let (trj, sgnj) = crate::qp::translated_site(data, rj, optidx, mpidx, true);
+                for (rj, &(trj, sgnj)) in sites.iter().enumerate() {
                     if trj >= n_site {
                         continue;
                     }
@@ -139,21 +138,19 @@ pub fn update_slater_elm_fsz(data: &mut ExpertModeData, state: &mut VmcOptimizat
     let (orbital_idx, orbital_sgn, slater) = build_orbital_idx_sgn_matrices_fsz(data, n_site);
     let n_site2 = state.slater_matrix.slater_elm.n_site2();
     let plane_len = n_site2 * n_site2;
+    let translations = translated_sites(data, n_site, n_mp_trans, n_qp_opt_trans);
     crate::threading::for_each_chunk_mut(
         &mut state.slater_matrix.slater_elm.as_mut_slice()[..n_qp_full * plane_len],
         plane_len,
         crate::threading::scaled_cost_ns(n_site, 5 * n_site2 * n_site2),
         |qp, plane| {
-            let rem = qp % n_qp_fix;
-            let mpidx = rem / n_sp_gauss_leg;
-            let optidx = qp / n_qp_fix;
-            for ri in 0..n_site {
-                let (tri, sgni) = crate::qp::translated_site(data, ri, optidx, mpidx, true);
+            let start = (qp / n_sp_gauss_leg) * n_site;
+            let sites = &translations[start..start + n_site];
+            for (ri, &(tri, sgni)) in sites.iter().enumerate() {
                 if tri >= n_site {
                     continue;
                 }
-                for rj in 0..n_site {
-                    let (trj, sgnj) = crate::qp::translated_site(data, rj, optidx, mpidx, true);
+                for (rj, &(trj, sgnj)) in sites.iter().enumerate() {
                     if trj >= n_site {
                         continue;
                     }
@@ -190,12 +187,31 @@ pub fn update_slater_elm_fsz(data: &mut ExpertModeData, state: &mut VmcOptimizat
     );
 }
 
+// Compose optimized and momentum translations once per sector. Spin
+// projections share the same translated sites and boundary signs.
+fn translated_sites(
+    data: &ExpertModeData,
+    n_site: usize,
+    momentum: usize,
+    optimized: usize,
+) -> Vec<(usize, i64)> {
+    let mut sites = Vec::with_capacity(optimized * momentum * n_site);
+    for opt in 0..optimized {
+        for mp in 0..momentum {
+            sites.extend(
+                (0..n_site).map(|site| crate::qp::translated_site(data, site, opt, mp, true)),
+            );
+        }
+    }
+    sites
+}
+
 type OrbitalMatrix<'a> = Cow<'a, mvmc_expert_parsers::IndexTable>;
 
 pub(crate) fn build_orbital_idx_sgn_matrices_fsz(
     data: &ExpertModeData,
     n_site: usize,
-) -> (OrbitalMatrix<'_>, OrbitalMatrix<'_>, Vec<Complex64>) {
+) -> (OrbitalMatrix<'_>, OrbitalMatrix<'_>, &[Complex64]) {
     debug_assert_eq!(n_site, data.modpara.nsite.max(0) as usize);
     let (orbital_idx, orbital_sgn) = match (&data.orbital_idx_matrix, &data.orbital_sgn_matrix) {
         (Some(idx), Some(sgn)) => (Cow::Borrowed(idx), Cow::Borrowed(sgn)),
@@ -204,8 +220,7 @@ pub(crate) fn build_orbital_idx_sgn_matrices_fsz(
             (Cow::Owned(idx), Cow::Owned(sgn))
         }
     };
-    let slater = data.slater_params.clone();
-    (orbital_idx, orbital_sgn, slater)
+    (orbital_idx, orbital_sgn, &data.slater_params)
 }
 
 #[cfg(test)]
@@ -341,6 +356,7 @@ mod tests {
             assert_eq!(indices[(2, 3)], 1);
             assert_eq!(indices[(3, 2)], 1);
             assert_eq!(indices[(0, 3)], 0);
+            assert_eq!(values.as_ptr(), data.slater_params.as_ptr());
             assert_eq!(values[1], Complex64::new(0.3, 0.2));
             if nmp > 0 {
                 for (i, row) in signs.rows().enumerate() {
