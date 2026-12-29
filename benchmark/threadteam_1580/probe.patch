@@ -1,0 +1,284 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 98c9a7bb..617e8092 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -699,6 +699,7 @@ dependencies = [
+  "tenferro-linalg",
+  "tenferro-runtime",
+  "tenferro-tensor",
++ "threadteam",
+  "tracing",
+ ]
+
+diff --git a/crates/mvmc-core/Cargo.toml b/crates/mvmc-core/Cargo.toml
+index 6658cb8a..b56fee04 100644
+--- a/crates/mvmc-core/Cargo.toml
++++ b/crates/mvmc-core/Cargo.toml
+@@ -31,6 +31,7 @@ qd = { version = "0.8", default-features = false }
+ tracing = { workspace = true }
+ rayon = { workspace = true }
+ spindle = "=0.2.6"
++threadteam = "=0.7.4"
+ mpi = { workspace = true, optional = true, features = ["complex"] }
+
+ [target.'cfg(target_os = "linux")'.dependencies]
+diff --git a/crates/mvmc-core/examples/cpu_scaling_contract_586.rs b/crates/mvmc-core/examples/cpu_scaling_contract_586.rs
+index bc80b82a..7f107174 100644
+--- a/crates/mvmc-core/examples/cpu_scaling_contract_586.rs
++++ b/crates/mvmc-core/examples/cpu_scaling_contract_586.rs
+@@ -58,10 +58,20 @@ fn main() {
+     let output = PathBuf::from(&args[4]);
+     std::fs::create_dir(&output).expect("fresh probe output directory");
+     threading::install(|| {
+-        trace::start_decisions();
++        let check = std::env::var_os("CHECK").is_some();
++        let micro = args[1] == "micro";
++        threading::probe_start(micro);
++        if micro {
++            return;
++        }
++        if check {
++            trace::start_decisions();
++            trace::start_with_raw_checkpoints();
++        }
++        let steps = if check { 20 } else { 2 };
+         let mut record = match args[1].as_str() {
+             "opt" => {
+-                let mut config = RunConfig::new(20, "real");
++                let mut config = RunConfig::new(steps, "real");
+                 config.seed = Some(79);
+                 config.nsmp = Some(1);
+                 config.initial_def = InitialDef::None;
+@@ -72,7 +82,13 @@ fn main() {
+                     &SingleProcessReducer,
+                 )
+                 .expect("L128 optimization probe");
+-                assert_eq!(summary.effective_nsteps, 20);
++                assert_eq!(summary.effective_nsteps, steps as usize);
++                if !check {
++                    for s in threading::dispatch_profile() {
++                        eprintln!("site {} {} {} {}", s.site, s.parallel, s.calls, s.nanos);
++                    }
++                    return;
++                }
+                 snapshot(&state, &rng)
+             }
+             "phys" => {
+@@ -82,10 +98,17 @@ fn main() {
+                 let result = run::vmc_phys_cal_to_dir(preparation, output.join("output"))
+                     .expect("L128 PhysCal probe");
+                 assert_eq!(result.iterations, 1);
++                if !check {
++                    for s in threading::dispatch_profile() {
++                        eprintln!("site {} {} {} {}", s.site, s.parallel, s.calls, s.nanos);
++                    }
++                    return;
++                }
+                 snapshot(&result.state, &result.final_rng)
+             }
+             _ => panic!("expected opt or phys"),
+         };
++        record["exact"]["events"] = serde_json::to_value(trace::finish()).unwrap();
+         let decisions: Vec<_> = trace::finish_decisions()
+             .into_iter()
+             .map(|(weight, draw)| (weight > draw, (draw * 4294967296.0) as u32))
+diff --git a/crates/mvmc-core/src/run.rs b/crates/mvmc-core/src/run.rs
+index e0f0607a..615f4d0d 100644
+--- a/crates/mvmc-core/src/run.rs
++++ b/crates/mvmc-core/src/run.rs
+@@ -1021,6 +1021,7 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn
+                 continue;
+             }
+             timer.start(3);
++            let probe_3 = std::time::Instant::now();
+             let sample_result = if data.modpara.grand_canonical {
+                 crate::gc::sample(data, state, rng).map(|_| ())
+             } else if use_fsz && data.backflow.is_some() {
+@@ -1049,6 +1050,7 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn
+                     .map(|_| ())
+             };
+             timer.stop(3);
++            eprintln!("phase3 {}", probe_3.elapsed().as_nanos());
+             // Keep exceptional events and any recovery-failure flush even
+             // when the sampler stops before the measurement loop.
+             let logged = drift
+@@ -1070,6 +1072,7 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn
+             });
+             clear_phys_quantity(state);
+             timer.start(4);
++            let probe_4 = std::time::Instant::now();
+             if data.modpara.grand_canonical {
+                 collective_result(
+                     crate::gc::measure(data, state, reducer),
+@@ -1090,6 +1093,7 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn
+                 });
+             }
+             timer.stop(4);
++            eprintln!("phase4 {}", probe_4.elapsed().as_nanos());
+             timer.start(21);
+             if logging {
+                 // C 1.5.0 vmccal.c and backflow_vmc.c both close the bin
+@@ -1672,6 +1676,7 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
+         crate::qp::update_qp_weight_for(data);
+         timer.stop(20);
+         timer.start(3);
++        let probe_3 = std::time::Instant::now();
+         // 2. Sampler.
+         let sample_result: Result<crate::sampling::SampleStats, String> =
+             if data.modpara.grand_canonical {
+@@ -1717,11 +1722,13 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
+             sync_real_fsz_shadow(&mut state.slater_matrix);
+         }
+         timer.stop(3);
++        eprintln!("phase3 {}", probe_3.elapsed().as_nanos());
+
+         // Julia proceeds after a void sampler early return, retaining the saved
+         // configurations. Any nonfinite SR result then stops before mutation.
+         // 3. Main accumulator.
+         timer.start(4);
++        let probe_4 = std::time::Instant::now();
+         timer.start(24);
+         clear_phys_quantity(state);
+         timer.stop(24);
+@@ -1745,6 +1752,7 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
+         }
+
+         timer.stop(4);
++        eprintln!("phase4 {}", probe_4.elapsed().as_nanos());
+         timer.start(21);
+         reduce_accumulators(state, reducer, all_complex, SrStorage::for_run(data));
+         timer.start_diag(960, timer.diagnostics.weightavg);
+@@ -1797,6 +1805,7 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
+
+         // 6. SR update.
+         timer.start(5);
++        let probe_5 = std::time::Instant::now();
+         // SR applies its update locally. Even a single writer needs a
+         // rollback point. A packed parameter vector covers the SR changes.
+         let before_sr = (run_files.is_some() || reducer.reduction_size() > 1)
+@@ -1831,6 +1840,7 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
+             _ => Ok(()),
+         };
+         timer.stop(5);
++        eprintln!("phase5 {}", probe_5.elapsed().as_nanos());
+         // CG writes its own row. In either mode a buffered write may first
+         // fail at C's scheduled FlushFile(step), including step zero.
+         let sr_output = match (run_files.as_mut(), &sr_result, sr_output) {
+diff --git a/crates/mvmc-core/src/threading.rs b/crates/mvmc-core/src/threading.rs
+index b6e4cca8..444ac234 100644
+--- a/crates/mvmc-core/src/threading.rs
++++ b/crates/mvmc-core/src/threading.rs
+@@ -678,6 +678,9 @@ pub(crate) fn with_qp_region_team<R: Send>(
+ ) -> R {
+     let threads = inner_thread_config().threads;
+     let width = qp_count.min(threads);
++    if matches!(probe(), Probe::Held(_) | Probe::Scoped(_)) {
++        return operation();
++    }
+     if !hoisted()
+         || width < 2
+         || REGION_TEAM.with(std::cell::Cell::get)
+@@ -739,6 +742,25 @@ fn fork(blocks: usize, body: impl Fn(usize) + Sync) {
+         let _block = BlockScope(IN_BLOCK.with(|flag| flag.replace(true)));
+         body(block);
+     };
++    let n = inner_thread_config().threads;
++    let work = |i: usize, _: usize| {
++        if i < blocks {
++            run(i)
++        }
++    };
++    match probe() {
++        Probe::Current => (),
++        Probe::Idle(team) => {
++            std::hint::black_box(team);
++        }
++        Probe::Held(team) => return team.exec(n).team(|t| t.run(work)).unwrap(),
++        Probe::Scoped(pool) => {
++            return threadteam::Exec::new(pool, n)
++                .unwrap()
++                .team(|t| t.run(work))
++                .unwrap()
++        }
++    }
+     // A bounded saved-sample team already owns this region. Do not enter a
+     // second pool while that team is active.
+     if REGION_TEAM.with(std::cell::Cell::get) {
+@@ -1476,3 +1498,77 @@ mod tests {
+         });
+     }
+ }
++
++enum Probe {
++    Current,
++    Idle(threadteam::Team),
++    Scoped(threadteam::Pool),
++    Held(threadteam::Team),
++}
++
++fn probe() -> &'static Probe {
++    static PROBE: OnceLock<Probe> = OnceLock::new();
++    PROBE.get_or_init(|| {
++        let width = inner_thread_config().threads;
++        let build = || {
++            threadteam::Pool::builder()
++                .threads(width)
++                .acquire_timeout(std::time::Duration::from_secs(5))
++                .proc_bind(&[threadteam::ProcBind::Unpinned])
++                .build()
++                .unwrap()
++        };
++        match std::env::var("PROBE").as_deref() {
++            Ok("idle") => Probe::Idle(build().into_team(width).expect("reserve team")),
++            Ok("held") => Probe::Held(build().into_team(width).expect("reserve team")),
++            Ok("scoped") => Probe::Scoped(build()),
++            Ok("current") | Err(_) => Probe::Current,
++            _ => panic!("unknown probe"),
++        }
++    })
++}
++
++/// Initialize the benchmark backend and optionally time empty regions.
++pub fn probe_start(micro: bool) {
++    let n = inner_thread_config().threads;
++    let t = Instant::now();
++    let backend = probe();
++    eprintln!("setup {}", t.elapsed().as_nanos());
++    if !micro {
++        return;
++    }
++    for _ in 0..6 {
++        let t = Instant::now();
++        for _ in 0..200 {
++            fork(n, |i| {
++                std::hint::black_box(i);
++            });
++        }
++        eprintln!("fork {}", t.elapsed().as_nanos() / 200);
++        if let Probe::Held(team) = backend {
++            team.exec(n)
++                .team(|team| {
++                    team.run_with(|p| {
++                        let t = Instant::now();
++                        for _ in 0..200 {
++                            p.barrier().unwrap();
++                        }
++                        if p.index() == 0 {
++                            eprintln!("barrier {}", t.elapsed().as_nanos() / 200);
++                        }
++                    })
++                })
++                .unwrap();
++        }
++        if let Probe::Scoped(pool) = backend {
++            let t = Instant::now();
++            for _ in 0..200 {
++                threadteam::Exec::new(pool, n)
++                    .unwrap()
++                    .team(|_| {})
++                    .unwrap();
++            }
++            eprintln!("scope {}", t.elapsed().as_nanos() / 200);
++        }
++    }
++}
